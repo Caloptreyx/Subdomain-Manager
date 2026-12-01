@@ -1,0 +1,2 @@
+DROP TABLE dev_caloptreyx_subdomains_cleanup;
+DROP INDEX dev_caloptreyx_subdomains_subdomains_allocation_uuid_idx;

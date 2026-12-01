@@ -34,7 +34,7 @@ mod get {
 }
 
 mod put {
-    use crate::settings::ExtensionSettingsData;
+    use crate::settings::{ExtensionSettingsData, REGEX_SIZE_LIMIT, validate_record_templates};
     use axum::http::StatusCode;
     use serde::Serialize;
     use shared::{
@@ -59,18 +59,19 @@ mod put {
         activity_logger: GetAdminActivityLogger,
         shared::Payload(data): shared::Payload<ExtensionSettingsData>,
     ) -> ApiResponseResult {
+        permissions.has_admin_permission("subdomains.manage")?;
+
         if let Err(errors) = shared::utils::validate_data(&data) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
 
-        permissions.has_admin_permission("subdomains.manage")?;
-
         let mut invalid = Vec::new();
         for pattern in &data.blacklist {
             if let Err(err) = regex::RegexBuilder::new(pattern)
                 .case_insensitive(true)
+                .size_limit(REGEX_SIZE_LIMIT)
                 .build()
             {
                 invalid.push(format!(
@@ -78,34 +79,38 @@ mod put {
                 ));
             }
         }
-        if !invalid.is_empty() {
-            return ApiResponse::new_serialized(ApiError::new_strings_value(invalid))
-                .with_status(StatusCode::BAD_REQUEST)
-                .ok();
+
+        invalid.extend(validate_record_templates(
+            "default_records",
+            &data.default_records,
+        ));
+
+        let mut seen_nests = HashSet::new();
+        for entry in &data.nest_records {
+            if !seen_nests.insert(entry.nest_uuid) {
+                invalid.push(format!("duplicate nest override for nest {}", entry.nest_uuid));
+            }
+            invalid.extend(validate_record_templates(
+                &format!("nest_records({})", entry.nest_uuid),
+                &entry.records,
+            ));
         }
 
         let mut seen_eggs = HashSet::new();
         for entry in &data.egg_records {
             if !seen_eggs.insert(entry.egg_uuid) {
-                return ApiResponse::error(format!(
-                    "duplicate egg override for egg {}",
-                    entry.egg_uuid
-                ))
-                .with_status(StatusCode::BAD_REQUEST)
-                .ok();
+                invalid.push(format!("duplicate egg override for egg {}", entry.egg_uuid));
             }
+            invalid.extend(validate_record_templates(
+                &format!("egg_records({})", entry.egg_uuid),
+                &entry.records,
+            ));
         }
 
-        let mut seen_nests = HashSet::new();
-        for entry in &data.nest_records {
-            if !seen_nests.insert(entry.nest_uuid) {
-                return ApiResponse::error(format!(
-                    "duplicate nest override for nest {}",
-                    entry.nest_uuid
-                ))
+        if !invalid.is_empty() {
+            return ApiResponse::new_serialized(ApiError::new_strings_value(invalid))
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
-            }
         }
 
         let mut settings = state.settings.get_mut().await?;

@@ -19,6 +19,13 @@ pub async fn auth(
     mut req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    if let Err(err) = permissions
+        .has_admin_permission("subdomains.read")
+        .or_else(|_| permissions.has_admin_permission("subdomains.manage"))
+    {
+        return Ok(err.into_response());
+    }
+
     let domain = match domain.first().map(|s| s.parse::<uuid::Uuid>()) {
         Some(Ok(uuid)) => uuid,
         _ => {
@@ -28,11 +35,7 @@ pub async fn auth(
         }
     };
 
-    if let Err(err) = permissions.has_admin_permission("subdomains.read") {
-        return Ok(err.into_response());
-    }
-
-    let domain = match crate::db::Domain::by_uuid(&state.database, domain).await {
+    let domain = match crate::db::Domain::by_uuid_write(&state.database, domain).await {
         Ok(Some(domain)) => domain,
         Ok(None) => {
             return Ok(ApiResponse::error("domain not found")
@@ -48,7 +51,10 @@ pub async fn auth(
 }
 
 mod patch {
-    use crate::db::{ApiDomain, Domain, Subdomain};
+    use crate::{
+        db::{ApiDomain, CleanupJob, Domain, Subdomain, is_unique_violation_anyhow},
+        providers::{domain_in_zone, normalize_and_validate_domain},
+    };
     use axum::http::StatusCode;
     use garde::Validate;
     use serde::{Deserialize, Serialize};
@@ -94,6 +100,7 @@ mod patch {
         (status = BAD_REQUEST, body = ApiError),
         (status = UNAUTHORIZED, body = ApiError),
         (status = NOT_FOUND, body = ApiError),
+        (status = CONFLICT, body = ApiError),
     ), params(
         (
             "domain" = uuid::Uuid,
@@ -108,33 +115,95 @@ mod patch {
         mut domain: GetDomain,
         shared::Payload(data): shared::Payload<Payload>,
     ) -> ApiResponseResult {
+        permissions.has_admin_permission("subdomains.manage")?;
+
         if let Err(errors) = shared::utils::validate_data(&data) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
 
-        permissions.has_admin_permission("subdomains.manage")?;
+        let new_domain = match data.domain.as_deref() {
+            Some(raw) => match normalize_and_validate_domain(raw) {
+                Ok(normalized) => Some(normalized),
+                Err(err) => {
+                    return ApiResponse::error(err)
+                        .with_status(StatusCode::BAD_REQUEST)
+                        .ok();
+                }
+            },
+            None => None,
+        };
+        let new_provider = data.provider.as_deref().map(|p| p.trim().to_lowercase());
+        if let Some(ref p) = new_provider
+            && p.is_empty()
+        {
+            return ApiResponse::error("provider must not be empty")
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+        }
+        let new_zone_id = data.zone_id.as_deref().map(|z| z.trim().to_string());
+        if let Some(ref z) = new_zone_id
+            && z.is_empty()
+        {
+            return ApiResponse::error("zone_id must not be empty")
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+        }
+        let new_credential = data.credential.as_deref().map(|c| c.trim().to_string());
+        if let Some(ref c) = new_credential
+            && c.is_empty()
+        {
+            return ApiResponse::error("credential must not be empty")
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+        }
 
-        let new_domain = data
-            .domain
-            .as_deref()
-            .map(|domain| domain.trim().trim_end_matches('.').to_lowercase());
-        let provider = data
-            .provider
-            .as_deref()
-            .map(|provider| provider.trim().to_lowercase())
+        let effective_domain = new_domain
+            .clone()
+            .unwrap_or_else(|| domain.domain.clone());
+        let provider = new_provider
+            .clone()
             .unwrap_or_else(|| domain.provider.clone());
-        let zone_id = data
-            .zone_id
-            .as_deref()
-            .map(|zone_id| zone_id.trim().to_string())
+        let zone_id = new_zone_id
+            .clone()
             .unwrap_or_else(|| domain.zone_id.clone());
 
-        // Re-verify the zone whenever provider credentials change.
-        if data.provider.is_some() || data.zone_id.is_some() || data.credential.is_some() {
-            let credential = match &data.credential {
-                Some(credential) => credential.trim().to_string(),
+        let domain_changed = effective_domain != domain.domain;
+        let provider_changed = provider != domain.provider;
+        let zone_id_changed = zone_id != domain.zone_id;
+
+        if domain_changed || provider_changed || zone_id_changed {
+            let subdomain_count = Subdomain::count_by_domain_uuid(&state.database, domain.uuid).await?;
+            let proxy_count = crate::service::reverse_proxies_on_domain(&state, domain.uuid).await?;
+            let proxy_cleanup_count =
+                crate::service::reverse_proxy_cleanups_on_domain(&state, domain.uuid).await?;
+            let cleanup_count = CleanupJob::count_by_domain_uuid(&state.database, domain.uuid).await?;
+
+            if subdomain_count > 0 || proxy_count > 0 || proxy_cleanup_count > 0 || cleanup_count > 0
+            {
+                return ApiResponse::error(
+                    "cannot change domain, provider or zone while subdomains, reverse proxies or pending DNS cleanups exist on this domain",
+                )
+                .with_status(StatusCode::CONFLICT)
+                .ok();
+            }
+        }
+
+        if domain_changed
+            && Domain::by_domain(&state.database, &effective_domain)
+                .await?
+                .is_some()
+        {
+            return ApiResponse::error("a domain with this name already exists")
+                .with_status(StatusCode::CONFLICT)
+                .ok();
+        }
+
+        // Re-verify the zone whenever domain, provider, zone_id, or credential changes.
+        if domain_changed || provider_changed || zone_id_changed || new_credential.is_some() {
+            let credential = match &new_credential {
+                Some(credential) => credential.clone(),
                 None => match state.database.decrypt_base64(&domain.credential).await {
                     Ok(credential) => credential.to_string(),
                     Err(err) => return ApiResponse::from(err).ok(),
@@ -149,35 +218,42 @@ mod patch {
                         .ok();
                 }
             };
-            if let Err(err) = client.verify().await {
-                return ApiResponse::error(format!("failed to verify zone: {err}"))
-                    .with_status(StatusCode::BAD_REQUEST)
-                    .ok();
+            let zone_name = match client.verify().await {
+                Ok(zone_name) => zone_name,
+                Err(err) => {
+                    return ApiResponse::error(format!("failed to verify zone: {err}"))
+                        .with_status(StatusCode::BAD_REQUEST)
+                        .ok();
+                }
+            };
+            if !domain_in_zone(&effective_domain, &zone_name) {
+                return ApiResponse::error(format!(
+                    "domain `{effective_domain}` is not within verified zone `{zone_name}`"
+                ))
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
             }
         }
 
-        if let Some(domain_name) = &new_domain
-            && *domain_name != domain.domain
-            && Domain::by_domain(&state.database, domain_name)
-                .await?
-                .is_some()
-        {
-            return ApiResponse::error("a domain with this name already exists")
-                .with_status(StatusCode::CONFLICT)
-                .ok();
-        }
-
-        let credential_provided = data.credential.is_some();
-        domain
+        let credential_provided = new_credential.is_some();
+        if let Err(err) = domain
             .update(
                 &state.database,
-                new_domain.as_deref(),
-                data.provider.is_some().then_some(provider.as_str()),
-                data.zone_id.is_some().then_some(zone_id.as_str()),
-                data.credential.as_deref().map(str::trim),
+                domain_changed.then_some(effective_domain.as_str()),
+                provider_changed.then_some(provider.as_str()),
+                zone_id_changed.then_some(zone_id.as_str()),
+                new_credential.as_deref(),
                 data.enabled,
             )
-            .await?;
+            .await
+        {
+            if is_unique_violation_anyhow(&err) {
+                return ApiResponse::error("a domain with this name already exists")
+                    .with_status(StatusCode::CONFLICT)
+                    .ok();
+            }
+            return ApiResponse::from(err).ok();
+        }
 
         let subdomain_count = Subdomain::count_by_domain_uuid(&state.database, domain.uuid).await?;
 
@@ -203,7 +279,7 @@ mod patch {
 }
 
 mod delete {
-    use crate::db::Subdomain;
+    use crate::db::{Subdomain, is_foreign_key_violation};
     use axum::{extract::Query, http::StatusCode};
     use serde::{Deserialize, Serialize};
     use shared::{
@@ -225,11 +301,29 @@ mod delete {
     #[derive(ToSchema, Serialize)]
     struct Response {}
 
+    #[derive(ToSchema, Serialize)]
+    struct ConflictResponse {
+        errors: Vec<String>,
+        reason: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subdomain_count: Option<i64>,
+    }
+
+    fn conflict(message: String, reason: &'static str, subdomain_count: Option<i64>) -> ApiResponseResult {
+        ApiResponse::new_serialized(ConflictResponse {
+            errors: vec![message],
+            reason,
+            subdomain_count,
+        })
+        .with_status(StatusCode::CONFLICT)
+        .ok()
+    }
+
     #[utoipa::path(delete, path = "/", responses(
         (status = OK, body = inline(Response)),
         (status = UNAUTHORIZED, body = ApiError),
         (status = NOT_FOUND, body = ApiError),
-        (status = CONFLICT, body = ApiError),
+        (status = CONFLICT, body = inline(ConflictResponse)),
     ), params(
         (
             "domain" = uuid::Uuid,
@@ -245,38 +339,93 @@ mod delete {
         state: GetState,
         permissions: GetPermissionManager,
         activity_logger: GetAdminActivityLogger,
-        domain: GetDomain,
+        mut domain: GetDomain,
         Query(params): Query<Params>,
     ) -> ApiResponseResult {
         permissions.has_admin_permission("subdomains.manage")?;
 
-        // proxies keep DNS records on this domain that only the Reverse
-        // Proxy Manager can clean up - force doesn't cover them
+        // Proxies keep DNS records on this domain that only the Reverse Proxy
+        // Manager can clean up - force doesn't cover them.
         let proxy_count = crate::service::reverse_proxies_on_domain(&state, domain.uuid).await?;
         if proxy_count > 0 {
-            return ApiResponse::error(format!(
-                "{proxy_count} reverse prox{} still use this domain, delete them in the Reverse Proxy Manager first",
-                if proxy_count == 1 { "y" } else { "ies" }
-            ))
-            .with_status(StatusCode::CONFLICT)
-            .ok();
+            return conflict(
+                format!(
+                    "{proxy_count} reverse prox{} still use this domain, delete them in the Reverse Proxy Manager first",
+                    if proxy_count == 1 { "y" } else { "ies" }
+                ),
+                "reverse_proxies",
+                None,
+            );
+        }
+
+        let proxy_cleanup_count =
+            crate::service::reverse_proxy_cleanups_on_domain(&state, domain.uuid).await?;
+        if proxy_cleanup_count > 0 {
+            return conflict(
+                format!(
+                    "{proxy_cleanup_count} pending reverse proxy DNS cleanup(s) still reference this domain, try again once they complete"
+                ),
+                "reverse_proxy_cleanup",
+                None,
+            );
         }
 
         let subdomain_count = Subdomain::count_by_domain_uuid(&state.database, domain.uuid).await?;
         if subdomain_count > 0 && !params.force {
-            return ApiResponse::error(format!(
-                "domain still has {subdomain_count} subdomain(s), pass force to delete them"
-            ))
-            .with_status(StatusCode::CONFLICT)
-            .ok();
+            return conflict(
+                format!(
+                    "domain still has {subdomain_count} subdomain(s), pass force to delete them"
+                ),
+                "subdomains",
+                Some(subdomain_count),
+            );
         }
 
-        if subdomain_count > 0 {
+        // Disable the domain first so new subdomains or reverse proxies cannot
+        // race in while slow remote DNS deletions are running.
+        if domain.enabled {
+            domain.set_enabled(&state.database, false).await?;
+        }
+
+        // Re-check reverse proxy references after disabling.
+        let proxy_count = crate::service::reverse_proxies_on_domain(&state, domain.uuid).await?;
+        if proxy_count > 0 {
+            return conflict(
+                format!(
+                    "{proxy_count} reverse prox{} still use this domain, delete them in the Reverse Proxy Manager first",
+                    if proxy_count == 1 { "y" } else { "ies" }
+                ),
+                "reverse_proxies",
+                None,
+            );
+        }
+        let proxy_cleanup_count =
+            crate::service::reverse_proxy_cleanups_on_domain(&state, domain.uuid).await?;
+        if proxy_cleanup_count > 0 {
+            return conflict(
+                format!(
+                    "{proxy_cleanup_count} pending reverse proxy DNS cleanup(s) still reference this domain, try again once they complete"
+                ),
+                "reverse_proxy_cleanup",
+                None,
+            );
+        }
+
+        let snapshotted = Subdomain::all_by_domain_uuid_write(&state.database, domain.uuid).await?;
+        if !snapshotted.is_empty() && !params.force {
+            let count = snapshotted.len() as i64;
+            return conflict(
+                format!("domain still has {count} subdomain(s), pass force to delete them"),
+                "subdomains",
+                Some(count),
+            );
+        }
+
+        let deleted_count = snapshotted.len() as i64;
+        if !snapshotted.is_empty() {
             match domain.provider_client(&state.database).await {
                 Ok(provider) => {
-                    for subdomain in
-                        Subdomain::all_by_domain_uuid(&state.database, domain.uuid).await?
-                    {
+                    for subdomain in &snapshotted {
                         for record in subdomain.records.iter() {
                             if let Err(err) = provider.delete_record(&record.id).await {
                                 tracing::warn!(
@@ -297,10 +446,21 @@ mod delete {
                 }
             }
 
-            Subdomain::delete_by_domain_uuid(&state.database, domain.uuid).await?;
+            let uuids: Vec<uuid::Uuid> = snapshotted.iter().map(|s| s.uuid).collect();
+            Subdomain::delete_by_uuids(&state.database, &uuids).await?;
         }
 
-        domain.delete(&state.database).await?;
+        if let Err(err) = domain.delete(&state.database).await {
+            if is_foreign_key_violation(&err) {
+                return conflict(
+                    "domain still has active subdomains or references and could not be deleted"
+                        .to_string(),
+                    "in_use",
+                    None,
+                );
+            }
+            return Err(err.into());
+        }
 
         activity_logger
             .log(
@@ -310,7 +470,7 @@ mod delete {
                     "domain": domain.domain,
                     "provider": domain.provider,
                     "zone_id": domain.zone_id,
-                    "subdomains_deleted": subdomain_count,
+                    "subdomains_deleted": deleted_count,
                 }),
             )
             .await;

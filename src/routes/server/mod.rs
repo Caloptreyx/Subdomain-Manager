@@ -115,13 +115,13 @@ mod post {
         activity_logger: GetServerActivityLogger,
         shared::Payload(data): shared::Payload<Payload>,
     ) -> ApiResponseResult {
+        permissions.has_server_permission("subdomains.create")?;
+
         if let Err(errors) = shared::utils::validate_data(&data) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
-
-        permissions.has_server_permission("subdomains.create")?;
 
         let subdomain = service::create(
             &state,
@@ -136,7 +136,7 @@ mod post {
         )
         .await?;
 
-        let api_subdomain = Subdomain::by_uuid_joined(&state.database, subdomain.uuid)
+        let api_subdomain = Subdomain::by_uuid_joined_write(&state.database, subdomain.uuid)
             .await?
             .ok_or_else(|| anyhow::anyhow!("subdomain not found after creation"))?
             .into_subdomain_api();

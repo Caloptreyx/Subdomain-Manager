@@ -42,7 +42,10 @@ mod get {
 }
 
 mod post {
-    use crate::db::{ApiDomain, Domain};
+    use crate::{
+        db::{ApiDomain, Domain, is_unique_violation_anyhow},
+        providers::{domain_in_zone, normalize_and_validate_domain},
+    };
     use axum::http::StatusCode;
     use garde::Validate;
     use serde::{Deserialize, Serialize};
@@ -86,18 +89,36 @@ mod post {
         activity_logger: GetAdminActivityLogger,
         shared::Payload(data): shared::Payload<Payload>,
     ) -> ApiResponseResult {
+        permissions.has_admin_permission("subdomains.manage")?;
+
         if let Err(errors) = shared::utils::validate_data(&data) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
 
-        permissions.has_admin_permission("subdomains.manage")?;
-
-        let domain = data.domain.trim().trim_end_matches('.').to_lowercase();
+        let domain = match normalize_and_validate_domain(&data.domain) {
+            Ok(domain) => domain,
+            Err(err) => {
+                return ApiResponse::error(err)
+                    .with_status(StatusCode::BAD_REQUEST)
+                    .ok();
+            }
+        };
         let provider = data.provider.trim().to_lowercase();
         let zone_id = data.zone_id.trim().to_string();
         let credential = data.credential.trim().to_string();
+
+        if zone_id.is_empty() {
+            return ApiResponse::error("zone_id must not be empty")
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+        }
+        if credential.is_empty() {
+            return ApiResponse::error("credential must not be empty")
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+        }
 
         let client = match crate::providers::build(&provider, &zone_id, &credential) {
             Ok(client) => client,
@@ -108,16 +129,27 @@ mod post {
             }
         };
 
-        if let Err(err) = client.verify().await {
-            return ApiResponse::error(format!("failed to verify zone: {err}"))
-                .with_status(StatusCode::BAD_REQUEST)
-                .ok();
-        }
-
         if Domain::by_domain(&state.database, &domain).await?.is_some() {
             return ApiResponse::error("a domain with this name already exists")
                 .with_status(StatusCode::CONFLICT)
                 .ok();
+        }
+
+        let zone_name = match client.verify().await {
+            Ok(zone_name) => zone_name,
+            Err(err) => {
+                return ApiResponse::error(format!("failed to verify zone: {err}"))
+                    .with_status(StatusCode::BAD_REQUEST)
+                    .ok();
+            }
+        };
+
+        if !domain_in_zone(&domain, &zone_name) {
+            return ApiResponse::error(format!(
+                "domain `{domain}` is not within verified zone `{zone_name}`"
+            ))
+            .with_status(StatusCode::BAD_REQUEST)
+            .ok();
         }
 
         let domain = match Domain::insert(
@@ -130,6 +162,11 @@ mod post {
         .await
         {
             Ok(domain) => domain,
+            Err(err) if is_unique_violation_anyhow(&err) => {
+                return ApiResponse::error("a domain with this name already exists")
+                    .with_status(StatusCode::CONFLICT)
+                    .ok();
+            }
             Err(err) => return ApiResponse::from(err).ok(),
         };
 

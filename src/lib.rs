@@ -3,7 +3,7 @@ use shared::{
     Extendible, State,
     extensions::{
         Extension, ExtensionPermissionsBuilder, ExtensionRouteBuilder,
-        settings::ExtensionSettingsDeserializer,
+        background_tasks::BackgroundTaskBuilder, settings::ExtensionSettingsDeserializer,
     },
     models::{
         BaseModel, CreatableModel, DeletableModel, EventEmittingModel, ListenerPriority,
@@ -13,8 +13,9 @@ use shared::{
     },
     permissions::PermissionGroup,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{sync::Arc, time::Duration};
 
+mod cleanup;
 mod db;
 mod model;
 mod providers;
@@ -82,22 +83,20 @@ impl Extension for ExtensionStruct {
             },
         );
 
-        // DELETE: best-effort cleanup of remote DNS records; the rows are
-        // removed by the ON DELETE CASCADE. Never fail the deletion.
+        // DELETE (Server): enqueue remote DNS records inside the delete
+        // transaction so no external HTTP calls or separate DB connections run
+        // inside the hook, and rolled-back deletions never wipe DNS.
         Server::register_delete_handler(
             ListenerPriority::Normal,
-            |server, _options, state, _transaction| {
+            |server, _options, _state, transaction| {
                 Box::pin(async move {
-                    match db::Subdomain::all_by_server_uuid_plain(&state.database, server.uuid)
-                        .await
+                    if let Err(err) =
+                        db::CleanupJob::enqueue_for_server_tx(transaction, server.uuid).await
                     {
-                        Ok(subdomains) => {
-                            delete_dns_records(state, &subdomains).await;
-                        }
-                        Err(err) => tracing::warn!(
+                        tracing::warn!(
                             server = %server.uuid,
-                            "failed to load subdomains for dns cleanup: {err:?}"
-                        ),
+                            "failed to enqueue dns cleanup for deleted server: {err:?}"
+                        );
                     }
 
                     Ok(())
@@ -105,18 +104,22 @@ impl Extension for ExtensionStruct {
             },
         );
 
+        // DELETE (ServerAllocation): enqueue DNS records and detach subdomains
+        // inside the delete transaction.
         ServerAllocation::register_delete_handler(
             ListenerPriority::Normal,
-            |allocation, _options, state, _transaction| {
+            |allocation, _options, _state, transaction| {
                 Box::pin(async move {
-                    match db::Subdomain::all_by_allocation_uuid(&state.database, allocation.uuid)
-                        .await
+                    if let Err(err) = db::CleanupJob::enqueue_and_clear_for_allocation_tx(
+                        transaction,
+                        allocation.uuid,
+                    )
+                    .await
                     {
-                        Ok(subdomains) => release_subdomains(state, subdomains).await,
-                        Err(err) => tracing::warn!(
+                        tracing::warn!(
                             allocation = %allocation.uuid,
-                            "failed to load subdomains for dns cleanup: {err:?}"
-                        ),
+                            "failed to enqueue dns cleanup for deleted allocation: {err:?}"
+                        );
                     }
 
                     Ok(())
@@ -130,14 +133,16 @@ impl Extension for ExtensionStruct {
                 successful: true,
                 ..
             } = &*event
+                && let Err(err) = db::CleanupJob::enqueue_and_clear_for_server_transfer(
+                    &state.database,
+                    server.uuid,
+                )
+                .await
             {
-                match db::Subdomain::all_by_server_uuid_plain(&state.database, server.uuid).await {
-                    Ok(subdomains) => release_subdomains(&state, subdomains).await,
-                    Err(err) => tracing::warn!(
-                        server = %server.uuid,
-                        "failed to load subdomains after transfer: {err:?}"
-                    ),
-                }
+                tracing::warn!(
+                    server = %server.uuid,
+                    "failed to enqueue dns cleanup after transfer: {err:?}"
+                );
             }
             Ok(())
         });
@@ -153,6 +158,30 @@ impl Extension for ExtensionStruct {
                 subdomains: Some(extension.subdomain_limit),
             },
         );
+    }
+
+    async fn initialize_background_tasks(
+        &mut self,
+        _state: State,
+        builder: BackgroundTaskBuilder,
+    ) -> BackgroundTaskBuilder {
+        builder
+            .add_task("dev.caloptreyx.subdomains::cleanup", |state| async move {
+                match cleanup::drain_once(&state).await {
+                    Ok(0) => {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        Ok(())
+                    }
+                    Ok(_) => Ok(()),
+                    Err(err) => {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        Err(err)
+                    }
+                }
+            })
+            .await;
+
+        builder
     }
 
     async fn initialize_router(
@@ -224,75 +253,5 @@ impl Extension for ExtensionStruct {
 
     async fn settings_deserializer(&self, _state: State) -> ExtensionSettingsDeserializer {
         Arc::new(settings::ExtensionSettingsDataDeserializer)
-    }
-}
-
-async fn delete_dns_records(
-    state: &State,
-    subdomains: &[db::Subdomain],
-) -> HashMap<uuid::Uuid, Vec<providers::StoredRecord>> {
-    let mut domains: HashMap<uuid::Uuid, Option<db::Domain>> = HashMap::new();
-    let mut remaining = HashMap::new();
-
-    for subdomain in subdomains {
-        let domain = match domains.entry(subdomain.domain_uuid) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                db::Domain::by_uuid(&state.database, subdomain.domain_uuid)
-                    .await
-                    .unwrap_or(None),
-            ),
-        };
-        let Some(domain) = domain else {
-            remaining.insert(subdomain.uuid, subdomain.records.to_vec());
-            continue;
-        };
-
-        let provider = match domain.provider_client(&state.database).await {
-            Ok(provider) => provider,
-            Err(err) => {
-                tracing::warn!(
-                    server = %subdomain.server_uuid,
-                    domain = %domain.domain,
-                    "failed to build dns provider for subdomain cleanup: {err:?}"
-                );
-                remaining.insert(subdomain.uuid, subdomain.records.to_vec());
-                continue;
-            }
-        };
-
-        let mut left = Vec::new();
-        for record in subdomain.records.iter() {
-            if let Err(err) = provider.delete_record(&record.id).await {
-                tracing::warn!(
-                    server = %subdomain.server_uuid,
-                    subdomain = %subdomain.name,
-                    record = %record.id,
-                    "failed to delete dns record: {err:?}"
-                );
-                left.push(record.clone());
-            }
-        }
-        remaining.insert(subdomain.uuid, left);
-    }
-
-    remaining
-}
-
-async fn release_subdomains(state: &State, subdomains: Vec<db::Subdomain>) {
-    let mut remaining = delete_dns_records(state, &subdomains).await;
-
-    for mut subdomain in subdomains {
-        let left = remaining.remove(&subdomain.uuid).unwrap_or_default();
-        if let Err(err) = subdomain
-            .update_allocation_and_records(&state.database, None, &left)
-            .await
-        {
-            tracing::warn!(
-                server = %subdomain.server_uuid,
-                subdomain = %subdomain.name,
-                "failed to reset subdomain after its allocation went away: {err:?}"
-            );
-        }
     }
 }

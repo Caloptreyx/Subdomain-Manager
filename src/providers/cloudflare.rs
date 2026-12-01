@@ -1,20 +1,26 @@
-use super::{DnsProvider, DnsRecordInput, DnsRecordType, StoredRecord};
-use std::time::Duration;
+use super::{DnsProvider, DnsRecordInput, DnsRecordType, StoredRecord, http_client, validate_zone_id};
 
 const BASE: &str = "https://api.cloudflare.com/client/v4";
 
+/// Minimum explicit TTL accepted on non-Enterprise Cloudflare zones.
+const MIN_EXPLICIT_TTL: u32 = 60;
+/// Maximum explicit TTL accepted by Cloudflare.
+const MAX_EXPLICIT_TTL: u32 = 86_400;
+
 pub struct CloudflareProvider {
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
     zone_id: String,
     token: String,
 }
 
 impl CloudflareProvider {
     pub fn new(zone_id: &str, token: &str) -> anyhow::Result<Self> {
+        validate_zone_id("cloudflare", zone_id)?;
+        if token.trim().is_empty() {
+            return Err(anyhow::anyhow!("cloudflare: api token is empty"));
+        }
         Ok(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .build()?,
+            client: http_client(),
             zone_id: zone_id.to_string(),
             token: token.to_string(),
         })
@@ -53,11 +59,46 @@ impl CloudflareProvider {
     }
 }
 
+/// Normalizes TTL for Cloudflare: `0` maps to `1` ("auto"); any explicit TTL
+/// is clamped into Cloudflare's valid `60..=86400` range.
+pub(crate) fn normalize_ttl(ttl: u32) -> u32 {
+    if ttl == 0 {
+        1
+    } else {
+        ttl.clamp(MIN_EXPLICIT_TTL, MAX_EXPLICIT_TTL)
+    }
+}
+
+/// Formats TXT content for Cloudflare: strings longer than 255 bytes are split
+/// into quoted `<=255`-byte character-strings separated by spaces.
+pub(crate) fn format_txt_content(value: &str) -> String {
+    if value.len() <= 255 {
+        return value.to_string();
+    }
+
+    let mut chunks = Vec::new();
+    let mut chunk = String::new();
+    for c in value.chars() {
+        if chunk.len() + c.len_utf8() > 255 {
+            chunks.push(std::mem::take(&mut chunk));
+        }
+        chunk.push(c);
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+
+    chunks
+        .iter()
+        .map(|chunk| format!("\"{}\"", chunk.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Request body for `POST /zones/{zone}/dns_records`. Split out so it can be
 /// unit-tested without a network.
 pub(crate) fn create_body(record: &DnsRecordInput) -> serde_json::Value {
-    // Cloudflare's "auto" ttl is 1
-    let ttl = if record.ttl == 0 { 1 } else { record.ttl };
+    let ttl = normalize_ttl(record.ttl);
 
     match record.record_type {
         DnsRecordType::SRV => serde_json::json!({
@@ -72,11 +113,16 @@ pub(crate) fn create_body(record: &DnsRecordInput) -> serde_json::Value {
             },
         }),
         record_type => {
+            let content = if record_type == DnsRecordType::TXT {
+                format_txt_content(&record.content)
+            } else {
+                record.content.clone()
+            };
             // `proxied` is only valid for A/AAAA/CNAME; sending it for TXT errors out
             let mut body = serde_json::json!({
                 "type": format!("{record_type:?}"),
                 "name": record.name,
-                "content": record.content,
+                "content": content,
                 "ttl": ttl,
             });
             if matches!(
@@ -162,7 +208,11 @@ impl DnsProvider for CloudflareProvider {
         let response = self
             .request(
                 reqwest::Method::DELETE,
-                &format!("/zones/{}/dns_records/{id}", self.zone_id),
+                &format!(
+                    "/zones/{}/dns_records/{}",
+                    self.zone_id,
+                    urlencoding::encode(id)
+                ),
             )
             .send()
             .await?;
@@ -193,6 +243,13 @@ mod tests {
     }
 
     #[test]
+    fn constructor_validates_zone_id_and_token() {
+        assert!(CloudflareProvider::new("0123456789abcdef0123456789abcdef", "tok").is_ok());
+        assert!(CloudflareProvider::new("short", "tok").is_err());
+        assert!(CloudflareProvider::new("0123456789abcdef0123456789abcdef", "  ").is_err());
+    }
+
+    #[test]
     fn create_body_a_auto_ttl_and_proxy() {
         let body = create_body(&record(DnsRecordType::A));
         assert_eq!(body["type"], "A");
@@ -203,11 +260,39 @@ mod tests {
     }
 
     #[test]
-    fn create_body_txt_omits_proxied() {
+    fn create_body_txt_omits_proxied_and_splits_long_content() {
         let body = create_body(&record(DnsRecordType::TXT));
         assert_eq!(body["type"], "TXT");
         assert_eq!(body["ttl"], 1);
         assert!(body.get("proxied").is_none());
+        assert_eq!(body["content"], "203.0.113.10");
+
+        let mut long = record(DnsRecordType::TXT);
+        long.content = "a".repeat(300);
+        let long_body = create_body(&long);
+        assert_eq!(
+            long_body["content"],
+            format!("\"{}\" \"{}\"", "a".repeat(255), "a".repeat(45))
+        );
+    }
+
+    #[test]
+    fn format_txt_content_escapes_quotes_and_respects_utf8_boundaries() {
+        let mut s = "x".repeat(254);
+        s.push('é'); // 2 bytes -> overflows 255, must go to next chunk cleanly
+        s.push('"');
+        let formatted = format_txt_content(&s);
+        assert_eq!(formatted, format!("\"{}\" \"é\\\"\"", "x".repeat(254)));
+    }
+
+    #[test]
+    fn normalize_ttl_clamps_explicit_values() {
+        assert_eq!(normalize_ttl(0), 1);
+        assert_eq!(normalize_ttl(1), 60);
+        assert_eq!(normalize_ttl(30), 60);
+        assert_eq!(normalize_ttl(60), 60);
+        assert_eq!(normalize_ttl(120), 120);
+        assert_eq!(normalize_ttl(100_000), 86_400);
     }
 
     #[test]

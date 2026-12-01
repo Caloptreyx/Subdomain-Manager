@@ -1,6 +1,10 @@
-use super::{DnsProvider, DnsRecordInput, DnsRecordType, StoredRecord};
-use serde::Deserialize;
-use std::{net::IpAddr, time::Duration};
+use super::{DnsProvider, DnsRecordInput, DnsRecordType, StoredRecord, http_client, validate_zone_id};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, LazyLock, Weak},
+};
 
 /// PowerDNS Authoritative only ever exposes the `localhost` server.
 const SERVER_ID: &str = "localhost";
@@ -16,22 +20,62 @@ struct Credential {
     api_key: String,
 }
 
-/// PowerDNS has no per-record ids - records live in RRsets keyed by name and
-/// type. Records are therefore addressed by `"{type} {name} {content}"`, where
-/// `name` is canonical (trailing dot) and `content` is in PowerDNS format.
-/// Only `content` may contain spaces.
-struct RecordKey<'a> {
+type RrsetLockKey = (String, String, String, DnsRecordType);
+
+static RRSET_LOCKS: LazyLock<std::sync::Mutex<HashMap<RrsetLockKey, Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Per-RRset in-process lock so concurrent read-modify-write mutations on the
+/// same `(api_url, zone, name, record_type)` don't clobber each other.
+fn rrset_lock(
+    api_url: &str,
+    zone: &str,
+    name: &str,
     record_type: DnsRecordType,
-    name: &'a str,
-    content: &'a str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let key = (
+        api_url.to_string(),
+        zone.to_ascii_lowercase(),
+        name.to_ascii_lowercase(),
+        record_type,
+    );
+    let mut map = RRSET_LOCKS.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if map.len() > 256 {
+        map.retain(|_, lock| lock.strong_count() > 0);
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
-impl<'a> RecordKey<'a> {
+/// PowerDNS has no per-record ids - records live in RRsets keyed by name and
+/// type. New record IDs are JSON-encoded; decoding remains backwards-compatible
+/// with the legacy `"{type} {name} {content}"` format stored in existing rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RecordKey {
+    #[serde(rename = "t")]
+    record_type: DnsRecordType,
+    #[serde(rename = "n")]
+    name: String,
+    #[serde(rename = "c")]
+    content: String,
+}
+
+impl RecordKey {
     fn encode(&self) -> String {
-        format!("{:?} {} {}", self.record_type, self.name, self.content)
+        serde_json::to_string(self).expect("failed to serialize powerdns record key")
     }
 
-    fn decode(id: &'a str) -> anyhow::Result<Self> {
+    fn decode(id: &str) -> anyhow::Result<Self> {
+        if id.starts_with('{') {
+            return serde_json::from_str::<Self>(id)
+                .map_err(|_| anyhow::anyhow!("powerdns: malformed record id `{id}`"));
+        }
+
+        // Legacy space-delimited format: "{type} {name} {content}"
         let mut parts = id.splitn(3, ' ');
         let (Some(record_type), Some(name), Some(content)) =
             (parts.next(), parts.next(), parts.next())
@@ -50,38 +94,58 @@ impl<'a> RecordKey<'a> {
 
         Ok(Self {
             record_type,
-            name,
-            content,
+            name: name.to_string(),
+            content: content.to_string(),
         })
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PdnsRecord {
+    content: String,
+    #[serde(default)]
+    disabled: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExistingRrset {
+    records: Vec<PdnsRecord>,
+    ttl: Option<u64>,
+    comments: Vec<serde_json::Value>,
+}
+
 pub struct PowerDnsProvider {
-    client: reqwest::Client,
-    /// `{api_url}/api/v1/servers/localhost/zones/{zone}.`
+    client: &'static reqwest::Client,
+    api_url: String,
+    zone: String,
+    /// `{api_url}/api/v1/servers/localhost/zones/{encoded_zone}.`
     zone_url: String,
     key: String,
 }
 
 impl PowerDnsProvider {
     pub fn new(zone: &str, credential: &str) -> anyhow::Result<Self> {
+        validate_zone_id("powerdns", zone)?;
+
         let credential: Credential = serde_json::from_str(credential).map_err(|_| {
             anyhow::anyhow!("powerdns: credential must be JSON with `api_url` and `api_key`")
         })?;
 
         let api_url = normalize_api_url(&credential.api_url)?;
-        if credential.api_key.is_empty() {
+        if credential.api_key.trim().is_empty() {
             return Err(anyhow::anyhow!("powerdns: api key is empty"));
         }
 
+        let canonical_zone = canonical(zone);
+
         Ok(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .build()?,
+            client: http_client(),
             zone_url: format!(
                 "{api_url}/api/v1/servers/{SERVER_ID}/zones/{}",
-                canonical(zone)
+                urlencoding::encode(&canonical_zone)
             ),
+            api_url,
+            zone: canonical_zone,
             key: credential.api_key,
         })
     }
@@ -111,13 +175,13 @@ impl PowerDnsProvider {
         Ok(Some(response.json().await?))
     }
 
-    /// Current records (PowerDNS content strings) and ttl of one RRset.
+    /// Current records (with `disabled` flags), ttl, and comments of one RRset.
     /// `Ok(None)` if the zone does not exist.
     async fn rrset(
         &self,
         name: &str,
         record_type: DnsRecordType,
-    ) -> anyhow::Result<Option<(Vec<String>, Option<u64>)>> {
+    ) -> anyhow::Result<Option<ExistingRrset>> {
         let record_type = format!("{record_type:?}");
         // Older PowerDNS versions ignore the filter and return every RRset,
         // hence the client-side filter below.
@@ -127,28 +191,7 @@ impl PowerDnsProvider {
         else {
             return Ok(None);
         };
-        let Some(rrset) = body["rrsets"].as_array().and_then(|rrsets| {
-            rrsets.iter().find(|rrset| {
-                rrset["type"] == record_type.as_str()
-                    && rrset["name"]
-                        .as_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
-            })
-        }) else {
-            return Ok(Some((Vec::new(), None)));
-        };
-
-        let contents = rrset["records"]
-            .as_array()
-            .map(|records| {
-                records
-                    .iter()
-                    .filter_map(|record| record["content"].as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(Some((contents, rrset["ttl"].as_u64())))
+        Ok(Some(parse_existing_rrset(&body, name, &record_type)))
     }
 
     async fn patch(&self, rrset: serde_json::Value) -> anyhow::Result<()> {
@@ -183,12 +226,65 @@ impl PowerDnsProvider {
     }
 }
 
+fn parse_existing_rrset(body: &serde_json::Value, name: &str, record_type: &str) -> ExistingRrset {
+    let Some(rrset) = body["rrsets"].as_array().and_then(|rrsets| {
+        rrsets.iter().find(|rrset| {
+            rrset["type"] == record_type
+                && rrset["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+    }) else {
+        return ExistingRrset::default();
+    };
+
+    let records = rrset["records"]
+        .as_array()
+        .map(|records| {
+            records
+                .iter()
+                .filter_map(|record| {
+                    record["content"].as_str().map(|content| PdnsRecord {
+                        content: content.to_string(),
+                        disabled: record["disabled"].as_bool().unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let comments = rrset["comments"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    ExistingRrset {
+        records,
+        ttl: rrset["ttl"].as_u64(),
+        comments,
+    }
+}
+
 /// Accepts the webserver root with or without a trailing `/` or `/api/v1`.
+/// Rejects URLs with query strings, fragments, or embedded credentials.
 fn normalize_api_url(url: &str) -> anyhow::Result<String> {
     let parsed = reqwest::Url::parse(url.trim())
         .map_err(|err| anyhow::anyhow!("powerdns: invalid api url: {err}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(anyhow::anyhow!("powerdns: api url must be http or https"));
+    }
+    if parsed.host_str().is_none() {
+        return Err(anyhow::anyhow!("powerdns: api url must include a host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow::anyhow!(
+            "powerdns: api url must not contain embedded credentials"
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(anyhow::anyhow!(
+            "powerdns: api url must not contain a query string or fragment"
+        ));
     }
 
     let url = parsed.as_str().trim_end_matches('/');
@@ -205,7 +301,26 @@ fn canonical(name: &str) -> String {
     }
 }
 
-/// Quotes TXT content, splitting it into <=255 byte character-strings.
+/// Escapes a single <=255-byte TXT character-string chunk in RFC 1035 / PowerDNS
+/// zone-file format: `\` and `"` are backslash-escaped, and control/non-ASCII
+/// bytes (`< 0x20` or `>= 0x7f`) are emitted as `\DDD`.
+fn escape_txt_chunk(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push('"');
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\{b:03}")),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Quotes TXT content, splitting it into <=255 raw-byte character-strings and
+/// escaping control / non-ASCII bytes as `\DDD`.
 fn txt_content(value: &str) -> String {
     let mut chunks = Vec::new();
     let mut chunk = String::new();
@@ -221,9 +336,70 @@ fn txt_content(value: &str) -> String {
 
     chunks
         .iter()
-        .map(|chunk| format!("\"{}\"", chunk.replace('\\', "\\\\").replace('"', "\\\"")))
+        .map(|chunk| escape_txt_chunk(chunk.as_bytes()))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Parses PowerDNS / RFC 1035 TXT zone-file content into raw byte chunks,
+/// unescaping `\DDD`, `\"`, `\\` so equivalent representations compare equal.
+fn parse_txt_chunks(raw: &str) -> Vec<Vec<u8>> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut chunks = Vec::new();
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+
+        let mut chunk = Vec::new();
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if i + 3 < bytes.len()
+                        && bytes[i + 1].is_ascii_digit()
+                        && bytes[i + 2].is_ascii_digit()
+                        && bytes[i + 3].is_ascii_digit()
+                    {
+                        let d = (bytes[i + 1] - b'0') as u16 * 100
+                            + (bytes[i + 2] - b'0') as u16 * 10
+                            + (bytes[i + 3] - b'0') as u16;
+                        if d <= 255 {
+                            chunk.push(d as u8);
+                            i += 4;
+                            continue;
+                        }
+                    }
+                    chunk.push(bytes[i + 1]);
+                    i += 2;
+                } else {
+                    chunk.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+        } else {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    chunk.push(bytes[i + 1]);
+                    i += 2;
+                } else {
+                    chunk.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        }
+        chunks.push(chunk);
+    }
+
+    chunks
 }
 
 /// Record content in PowerDNS zone-file format.
@@ -243,7 +419,8 @@ fn record_content(record: &DnsRecordInput) -> String {
 }
 
 /// Whether two content strings denote the same record. PowerDNS normalizes
-/// what it stores (IPv6 compression, name case), so compare semantically.
+/// what it stores (IPv6 compression, name case, TXT `\DDD` escapes), so
+/// compare semantically.
 fn content_matches(record_type: DnsRecordType, a: &str, b: &str) -> bool {
     match record_type {
         DnsRecordType::A | DnsRecordType::AAAA => {
@@ -253,27 +430,36 @@ fn content_matches(record_type: DnsRecordType, a: &str, b: &str) -> bool {
             }
         }
         DnsRecordType::CNAME | DnsRecordType::SRV => a.eq_ignore_ascii_case(b),
-        DnsRecordType::TXT => a == b,
+        DnsRecordType::TXT => a == b || parse_txt_chunks(a) == parse_txt_chunks(b),
     }
 }
 
-/// PATCH rrset replacing the whole RRset with `contents`.
+/// PATCH rrset replacing the whole RRset while preserving per-record `disabled`
+/// flags and existing RRset `comments`.
 fn replace_rrset(
     name: &str,
     record_type: DnsRecordType,
     ttl: u64,
-    contents: &[String],
+    records: &[PdnsRecord],
+    comments: &[serde_json::Value],
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut rrset = serde_json::json!({
         "name": name,
         "type": format!("{record_type:?}"),
         "ttl": ttl,
         "changetype": "REPLACE",
-        "records": contents
+        "records": records
             .iter()
-            .map(|content| serde_json::json!({ "content": content, "disabled": false }))
+            .map(|record| serde_json::json!({
+                "content": record.content,
+                "disabled": record.disabled,
+            }))
             .collect::<Vec<_>>(),
-    })
+    });
+    if !comments.is_empty() {
+        rrset["comments"] = serde_json::Value::Array(comments.to_vec());
+    }
+    rrset
 }
 
 /// Whether a zone response has an RRset with records (of any type) named
@@ -322,7 +508,7 @@ impl DnsProvider for PowerDnsProvider {
     }
 
     // RRsets can only be replaced as a whole, so creating and deleting are
-    // read-modify-write. Concurrent changes to the same name+type may race.
+    // read-modify-write serialized per RRset via `rrset_lock`.
     // Records are addressed by content, so an identical record that already
     // exists is refused rather than adopted: deleting it later would remove
     // a record this extension did not create.
@@ -330,30 +516,50 @@ impl DnsProvider for PowerDnsProvider {
         let name = canonical(&record.name);
         let content = record_content(record);
 
-        let (mut contents, _) = self
+        let lock = rrset_lock(&self.api_url, &self.zone, &name, record.record_type);
+        let _guard = lock.lock().await;
+
+        let mut existing = self
             .rrset(&name, record.record_type)
             .await?
             .ok_or_else(|| anyhow::anyhow!("powerdns: zone not found"))?;
-        if contents
+        if existing
+            .records
             .iter()
-            .any(|existing| content_matches(record.record_type, existing, &content))
+            .any(|r| content_matches(record.record_type, &r.content, &content))
         {
             return Err(anyhow::anyhow!(
                 "powerdns: {:?} record {name} {content} already exists",
                 record.record_type
             ));
         }
-        contents.push(content.clone());
 
-        let ttl = if record.ttl == 0 { AUTO_TTL } else { record.ttl };
-        self.patch(replace_rrset(&name, record.record_type, ttl.into(), &contents))
-            .await?;
+        let requested_ttl = u64::from(if record.ttl == 0 { AUTO_TTL } else { record.ttl });
+        let ttl = if !existing.records.is_empty() {
+            existing.ttl.unwrap_or(requested_ttl)
+        } else {
+            requested_ttl
+        };
+
+        existing.records.push(PdnsRecord {
+            content: content.clone(),
+            disabled: false,
+        });
+
+        self.patch(replace_rrset(
+            &name,
+            record.record_type,
+            ttl,
+            &existing.records,
+            &existing.comments,
+        ))
+        .await?;
 
         Ok(StoredRecord {
             id: RecordKey {
                 record_type: record.record_type,
-                name: &name,
-                content: &content,
+                name,
+                content,
             }
             .encode(),
             record_type: record.record_type,
@@ -365,15 +571,19 @@ impl DnsProvider for PowerDnsProvider {
     async fn delete_record(&self, id: &str) -> anyhow::Result<()> {
         let key = RecordKey::decode(id)?;
 
-        let Some((contents, ttl)) = self.rrset(key.name, key.record_type).await? else {
+        let lock = rrset_lock(&self.api_url, &self.zone, &key.name, key.record_type);
+        let _guard = lock.lock().await;
+
+        let Some(existing) = self.rrset(&key.name, key.record_type).await? else {
             return Ok(());
         };
-        let remaining: Vec<String> = contents
+        let remaining: Vec<PdnsRecord> = existing
+            .records
             .iter()
-            .filter(|existing| !content_matches(key.record_type, existing, key.content))
+            .filter(|r| !content_matches(key.record_type, &r.content, &key.content))
             .cloned()
             .collect();
-        if remaining.len() == contents.len() {
+        if remaining.len() == existing.records.len() {
             return Ok(());
         }
 
@@ -385,10 +595,11 @@ impl DnsProvider for PowerDnsProvider {
             })
         } else {
             replace_rrset(
-                key.name,
+                &key.name,
                 key.record_type,
-                ttl.unwrap_or(AUTO_TTL.into()),
+                existing.ttl.unwrap_or(AUTO_TTL.into()),
                 &remaining,
+                &existing.comments,
             )
         };
 
@@ -414,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn api_url_accepts_root_or_api_path() {
+    fn api_url_accepts_root_or_api_path_and_rejects_unsafe_components() {
         for url in [
             "http://127.0.0.1:8081",
             "http://127.0.0.1:8081/",
@@ -423,12 +634,34 @@ mod tests {
         ] {
             assert_eq!(normalize_api_url(url).unwrap(), "http://127.0.0.1:8081");
         }
-        assert!(normalize_api_url("ftp://127.0.0.1").is_err());
-        assert!(normalize_api_url("127.0.0.1:8081").is_err());
+        for bad in [
+            "ftp://127.0.0.1",
+            "127.0.0.1:8081",
+            "http://127.0.0.1:8081?foo=bar",
+            "http://127.0.0.1:8081#frag",
+            "http://user@127.0.0.1:8081",
+            "http://user:pass@127.0.0.1:8081",
+        ] {
+            assert!(normalize_api_url(bad).is_err(), "{bad} should be rejected");
+        }
     }
 
     #[test]
-    fn content_formats() {
+    fn constructor_validates_zone_and_encodes_url() {
+        let cred = r#"{"api_url":"http://127.0.0.1:8081","api_key":"secret"}"#;
+        let provider = PowerDnsProvider::new("example.com", cred).unwrap();
+        assert_eq!(
+            provider.zone_url,
+            "http://127.0.0.1:8081/api/v1/servers/localhost/zones/example.com."
+        );
+
+        assert!(PowerDnsProvider::new("../other", cred).is_err());
+        assert!(PowerDnsProvider::new("example.com?x=1", cred).is_err());
+        assert!(PowerDnsProvider::new("example.com", r#"{"api_url":"http://127.0.0.1:8081","api_key":"   "}"#).is_err());
+    }
+
+    #[test]
+    fn content_formats_and_non_ascii_txt_roundtrip() {
         assert_eq!(
             record_content(&record(DnsRecordType::SRV, "mc.example.com")),
             "10 5 25565 mc.example.com."
@@ -441,6 +674,14 @@ mod tests {
             record_content(&record(DnsRecordType::TXT, r#"say "hi" \o/"#)),
             r#""say \"hi\" \\o/""#
         );
+
+        // Non-ASCII and control bytes are escaped as \DDD
+        let encoded = txt_content("café\n");
+        assert_eq!(encoded, r#""caf\195\169\010""#);
+        // Matches both escaped PowerDNS response and raw UTF-8 representation
+        assert!(content_matches(DnsRecordType::TXT, &encoded, r#""caf\195\169\010""#));
+        assert!(content_matches(DnsRecordType::TXT, &encoded, "\"café\n\""));
+        assert!(!content_matches(DnsRecordType::TXT, &encoded, "\"cafe\n\""));
     }
 
     #[test]
@@ -469,6 +710,42 @@ mod tests {
     }
 
     #[test]
+    fn replace_rrset_preserves_disabled_and_comments() {
+        let zone = serde_json::json!({
+            "rrsets": [{
+                "name": "mc.example.com.",
+                "type": "A",
+                "ttl": 600,
+                "records": [
+                    { "content": "198.51.100.1", "disabled": true },
+                    { "content": "198.51.100.2", "disabled": false }
+                ],
+                "comments": [
+                    { "content": "manual note", "account": "admin", "modified_at": 1700000000 }
+                ]
+            }]
+        });
+
+        let existing = parse_existing_rrset(&zone, "mc.example.com.", "A");
+        assert_eq!(existing.ttl, Some(600));
+        assert_eq!(existing.records.len(), 2);
+        assert!(existing.records[0].disabled);
+        assert!(!existing.records[1].disabled);
+        assert_eq!(existing.comments.len(), 1);
+
+        let payload = replace_rrset(
+            "mc.example.com.",
+            DnsRecordType::A,
+            existing.ttl.unwrap(),
+            &existing.records,
+            &existing.comments,
+        );
+        assert_eq!(payload["records"][0]["disabled"], true);
+        assert_eq!(payload["records"][1]["disabled"], false);
+        assert_eq!(payload["comments"][0]["content"], "manual note");
+    }
+
+    #[test]
     fn has_records_named_checks_every_type_but_skips_empty_rrsets() {
         // older PowerDNS versions return every RRset, whatever the filter
         let zone = serde_json::json!({
@@ -490,17 +767,28 @@ mod tests {
     }
 
     #[test]
-    fn record_key_roundtrips_content_with_spaces() {
+    fn record_key_roundtrips_json_and_legacy_formats() {
         let id = RecordKey {
             record_type: DnsRecordType::SRV,
-            name: "_minecraft._tcp.mc.example.com.",
-            content: "10 5 25565 mc.example.com.",
+            name: "_minecraft._tcp.mc.example.com.".to_string(),
+            content: "10 5 25565 mc.example.com.".to_string(),
         }
         .encode();
+        assert!(id.starts_with('{'));
         let key = RecordKey::decode(&id).unwrap();
         assert_eq!(key.record_type, DnsRecordType::SRV);
         assert_eq!(key.name, "_minecraft._tcp.mc.example.com.");
         assert_eq!(key.content, "10 5 25565 mc.example.com.");
+
+        // Backwards-compatible legacy format
+        let legacy =
+            RecordKey::decode("SRV _minecraft._tcp.mc.example.com. 10 5 25565 mc.example.com.")
+                .unwrap();
+        assert_eq!(legacy.record_type, DnsRecordType::SRV);
+        assert_eq!(legacy.name, "_minecraft._tcp.mc.example.com.");
+        assert_eq!(legacy.content, "10 5 25565 mc.example.com.");
+
         assert!(RecordKey::decode("MX example.com. 10 mail.").is_err());
+        assert!(RecordKey::decode("{invalid json").is_err());
     }
 }

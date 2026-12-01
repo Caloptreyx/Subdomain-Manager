@@ -22,6 +22,14 @@ pub async fn auth(
     mut req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    if let Err(err) = permissions
+        .has_server_permission("subdomains.read")
+        .or_else(|_| permissions.has_server_permission("subdomains.update"))
+        .or_else(|_| permissions.has_server_permission("subdomains.delete"))
+    {
+        return Ok(err.into_response());
+    }
+
     let subdomain = match subdomain.get(1).map(|s| s.parse::<uuid::Uuid>()) {
         Some(Ok(uuid)) => uuid,
         _ => {
@@ -30,10 +38,6 @@ pub async fn auth(
                 .into_response());
         }
     };
-
-    if let Err(err) = permissions.has_server_permission("subdomains.read") {
-        return Ok(err.into_response());
-    }
 
     let subdomain = match crate::db::Subdomain::by_uuid(&state.database, subdomain).await {
         Ok(Some(subdomain)) if subdomain.server_uuid == server.uuid => subdomain,
@@ -107,17 +111,17 @@ mod patch {
         activity_logger: GetServerActivityLogger,
         shared::Payload(data): shared::Payload<Payload>,
     ) -> ApiResponseResult {
+        permissions.has_server_permission("subdomains.update")?;
+
         if let Err(errors) = shared::utils::validate_data(&data) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
 
-        permissions.has_server_permission("subdomains.update")?;
-
         service::change_allocation(&state, &server, &mut subdomain, data.allocation_uuid).await?;
 
-        let api_subdomain = Subdomain::by_uuid_joined(&state.database, subdomain.uuid)
+        let api_subdomain = Subdomain::by_uuid_joined_write(&state.database, subdomain.uuid)
             .await?
             .ok_or_else(|| anyhow::anyhow!("subdomain not found after update"))?
             .into_subdomain_api();
@@ -143,8 +147,7 @@ mod patch {
 
 mod delete {
     use crate::service;
-    use axum::extract::Query;
-    use serde::{Deserialize, Serialize};
+    use serde::Serialize;
     use shared::{
         ApiError, GetState,
         models::{
@@ -156,13 +159,6 @@ mod delete {
     use utoipa::ToSchema;
 
     use super::GetSubdomain;
-
-    #[derive(ToSchema, Deserialize)]
-    pub struct Params {
-        /// Delete the row even if remote record deletion fails.
-        #[serde(default)]
-        force: bool,
-    }
 
     #[derive(ToSchema, Serialize)]
     struct Response {}
@@ -183,22 +179,17 @@ mod delete {
             description = "The subdomain ID",
             example = "123e4567-e89b-12d3-a456-426614174000",
         ),
-        (
-            "force" = Option<bool>, Query,
-            description = "Delete even when remote record deletion fails",
-        ),
     ))]
     pub async fn route(
         state: GetState,
         permissions: GetPermissionManager,
         _server: GetServer,
-        subdomain: GetSubdomain,
+        mut subdomain: GetSubdomain,
         activity_logger: GetServerActivityLogger,
-        Query(params): Query<Params>,
     ) -> ApiResponseResult {
         permissions.has_server_permission("subdomains.delete")?;
 
-        service::delete(&state, &subdomain, params.force).await?;
+        service::delete(&state, &mut subdomain, false).await?;
 
         activity_logger
             .log(
@@ -208,7 +199,6 @@ mod delete {
                     "name": subdomain.name,
                     "domain_uuid": subdomain.domain_uuid,
                     "created": subdomain.created,
-                    "forced": params.force,
                 }),
             )
             .await;

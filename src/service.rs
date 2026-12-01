@@ -1,6 +1,6 @@
 //! Subdomain operations shared by the server and admin routes.
 use crate::{
-    db::{Domain, Subdomain},
+    db::{Domain, Subdomain, is_unique_violation},
     providers::{DnsProvider, DnsRecordInput, StoredRecord},
     records,
     settings::ExtensionSettingsData,
@@ -36,6 +36,19 @@ async fn settings(state: &State) -> Result<ExtensionSettingsData, anyhow::Error>
         .unwrap_or_default())
 }
 
+/// Best-effort rollback of DNS records that were created before a subsequent
+/// failure.
+async fn rollback_dns_records(provider: &dyn DnsProvider, created: &[StoredRecord]) {
+    for stored in created {
+        if let Err(err) = provider.delete_record(&stored.id).await {
+            tracing::warn!(
+                record = %stored.id,
+                "failed to roll back dns record: {err:?}"
+            );
+        }
+    }
+}
+
 /// Creates records sequentially; on failure deletes what was already created
 /// (best effort) and propagates the provider error.
 async fn create_dns_records(
@@ -48,14 +61,7 @@ async fn create_dns_records(
         match provider.create_record(record).await {
             Ok(stored) => created.push(stored),
             Err(err) => {
-                for stored in &created {
-                    if let Err(err) = provider.delete_record(&stored.id).await {
-                        tracing::warn!(
-                            record = %stored.id,
-                            "failed to roll back dns record: {err:?}"
-                        );
-                    }
-                }
+                rollback_dns_records(provider, &created).await;
                 return Err(err);
             }
         }
@@ -64,26 +70,33 @@ async fn create_dns_records(
     Ok(created)
 }
 
-/// Whether the Reverse Proxy Manager extension is installed (its table
-/// exists).
-async fn reverse_proxy_installed(state: &State) -> Result<bool, anyhow::Error> {
-    let table: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('dev_caloptreyx_reverseproxy_proxies')::text")
-            .fetch_one(state.database.read())
-            .await?;
+/// Whether the Reverse Proxy Manager extension's table exists on the given
+/// executor.
+async fn table_exists<'e, E>(executor: E, table_name: &str) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let table: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+        .bind(table_name)
+        .fetch_one(executor)
+        .await?;
     Ok(table.is_some())
 }
 
-/// Whether the Reverse Proxy Manager extension already serves `fqdn`.
-async fn used_by_reverse_proxy(state: &State, fqdn: &str) -> Result<bool, anyhow::Error> {
-    if !reverse_proxy_installed(state).await? {
+/// Whether the Reverse Proxy Manager extension already serves `fqdn` (checked
+/// inside the caller's transaction).
+async fn used_by_reverse_proxy_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    fqdn: &str,
+) -> Result<bool, anyhow::Error> {
+    if !table_exists(&mut **tx, "dev_caloptreyx_reverseproxy_proxies").await? {
         return Ok(false);
     }
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM dev_caloptreyx_reverseproxy_proxies WHERE domain = $1)",
     )
     .bind(fqdn)
-    .fetch_one(state.database.read())
+    .fetch_one(&mut **tx)
     .await?)
 }
 
@@ -92,14 +105,32 @@ pub async fn reverse_proxies_on_domain(
     state: &State,
     domain_uuid: uuid::Uuid,
 ) -> Result<i64, anyhow::Error> {
-    if !reverse_proxy_installed(state).await? {
+    if !table_exists(state.database.write(), "dev_caloptreyx_reverseproxy_proxies").await? {
         return Ok(0);
     }
     Ok(sqlx::query_scalar(
         "SELECT COUNT(*) FROM dev_caloptreyx_reverseproxy_proxies WHERE managed_domain_uuid = $1",
     )
     .bind(domain_uuid)
-    .fetch_one(state.database.read())
+    .fetch_one(state.database.write())
+    .await?)
+}
+
+/// Number of pending Reverse Proxy Manager DNS cleanup jobs referencing a
+/// managed domain.
+pub async fn reverse_proxy_cleanups_on_domain(
+    state: &State,
+    domain_uuid: uuid::Uuid,
+) -> Result<i64, anyhow::Error> {
+    if !table_exists(state.database.write(), "dev_caloptreyx_reverseproxy_cleanup").await? {
+        return Ok(0);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM dev_caloptreyx_reverseproxy_cleanup
+         WHERE kind = 'dns_record' AND payload->>'managed_domain_uuid' = $1",
+    )
+    .bind(domain_uuid.to_string())
+    .fetch_one(state.database.write())
     .await?)
 }
 
@@ -154,17 +185,15 @@ async fn ensure_names_free(
         }
     }
 
-    for name in names {
-        let in_use = provider
-            .name_in_use(name)
-            .await
-            .map_err(|err| bad_request(format!("failed to check existing dns records: {err}")))?;
-        if in_use {
-            return Err(user_error(
-                format!("{name} already has dns records at the provider"),
-                StatusCode::CONFLICT,
-            ));
-        }
+    if let Some(conflict) = provider
+        .names_in_use(&names)
+        .await
+        .map_err(|err| bad_request(format!("failed to check existing dns records: {err}")))?
+    {
+        return Err(user_error(
+            format!("{conflict} already has dns records at the provider"),
+            StatusCode::CONFLICT,
+        ));
     }
 
     Ok(())
@@ -212,45 +241,126 @@ pub async fn create(
         return Err(bad_request("this subdomain name is not allowed"));
     }
 
-    if options.enforce_limit {
-        let limit = crate::model::subdomain_limit(server)?;
-        if Subdomain::count_by_server_uuid(&state.database, server.uuid).await? >= limit as i64 {
-            return Err(bad_request("subdomain limit reached for this server"));
-        }
-    }
-
-    let domain = Domain::by_uuid(&state.database, domain_uuid)
+    let domain = Domain::by_uuid_write(&state.database, domain_uuid)
         .await?
         .filter(|domain| domain.enabled)
         .ok_or_else(|| bad_request("domain not found"))?;
     let allocation = server_allocation(state, server, allocation_uuid).await?;
-
-    if Subdomain::by_domain_and_name(&state.database, domain.uuid, &name)
-        .await?
-        .is_some()
-    {
-        return Err(user_error("this subdomain is already taken", StatusCode::CONFLICT));
-    }
-    if used_by_reverse_proxy(state, &format!("{name}.{}", domain.domain)).await? {
-        return Err(user_error(
-            "this name is already used by a reverse proxy",
-            StatusCode::CONFLICT,
-        ));
-    }
-
     let record_inputs = render_records(state, server, &domain, &name, &allocation).await?;
     let provider = domain.provider_client(&state.database).await?;
-    let stored_records = create_records_at(&*provider, &record_inputs).await?;
 
-    Ok(Subdomain::insert(
-        &state.database,
-        server.uuid,
-        domain.uuid,
-        Some(allocation.uuid),
-        &name,
-        &stored_records,
-    )
-    .await?)
+    // Atomically enforce server limit, domain enabled status, uniqueness, and
+    // reverse-proxy conflicts by reserving the subdomain row inside a
+    // transaction serialized per server via a transaction-scoped advisory lock.
+    let mut reserved = {
+        let mut tx = state.database.write().begin().await?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(server.uuid.to_string())
+            .execute(&mut *tx)
+            .await?;
+
+        let locked_domain = sqlx::query_as::<_, Domain>(
+            "SELECT * FROM dev_caloptreyx_subdomains_domains WHERE uuid = $1 FOR SHARE",
+        )
+        .bind(domain_uuid)
+        .fetch_optional(&mut *tx)
+        .await?
+        .filter(|d| d.enabled)
+        .ok_or_else(|| bad_request("domain not found"))?;
+
+        if options.enforce_limit {
+            let limit = crate::model::subdomain_limit(server)?;
+            let current: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM dev_caloptreyx_subdomains_subdomains WHERE server_uuid = $1",
+            )
+            .bind(server.uuid)
+            .fetch_one(&mut *tx)
+            .await?;
+            if current >= limit as i64 {
+                return Err(bad_request("subdomain limit reached for this server"));
+            }
+        }
+
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM dev_caloptreyx_subdomains_subdomains
+                 WHERE domain_uuid = $1 AND name = $2
+             )",
+        )
+        .bind(locked_domain.uuid)
+        .bind(&name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists {
+            return Err(user_error(
+                "this subdomain is already taken",
+                StatusCode::CONFLICT,
+            ));
+        }
+
+        if used_by_reverse_proxy_tx(&mut tx, &format!("{name}.{}", locked_domain.domain)).await? {
+            return Err(user_error(
+                "this name is already used by a reverse proxy",
+                StatusCode::CONFLICT,
+            ));
+        }
+
+        let row = match sqlx::query_as::<_, Subdomain>(
+            "INSERT INTO dev_caloptreyx_subdomains_subdomains
+                 (server_uuid, domain_uuid, allocation_uuid, name, records)
+             VALUES ($1, $2, $3, $4, '[]'::jsonb) RETURNING *",
+        )
+        .bind(server.uuid)
+        .bind(locked_domain.uuid)
+        .bind(Some(allocation.uuid))
+        .bind(&name)
+        .fetch_one(&mut *tx)
+        .await
+        {
+            Ok(row) => row,
+            Err(err) if is_unique_violation(&err) => {
+                return Err(user_error(
+                    "this subdomain is already taken",
+                    StatusCode::CONFLICT,
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        tx.commit().await?;
+        row
+    };
+
+    // Perform external DNS provider calls outside any DB transaction.
+    let stored_records = match create_records_at(&*provider, &record_inputs).await {
+        Ok(records) => records,
+        Err(err) => {
+            if let Err(del_err) = reserved.delete(&state.database).await {
+                tracing::warn!(
+                    subdomain = %reserved.uuid,
+                    "failed to release reserved subdomain row after dns error: {del_err:?}"
+                );
+            }
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = reserved
+        .update_records(&state.database, &stored_records)
+        .await
+    {
+        rollback_dns_records(&*provider, &stored_records).await;
+        if let Err(del_err) = reserved.delete(&state.database).await {
+            tracing::warn!(
+                subdomain = %reserved.uuid,
+                "failed to clean up reserved subdomain row after db error: {del_err:?}"
+            );
+        }
+        return Err(err.into());
+    }
+
+    Ok(reserved)
 }
 
 /// Points a subdomain at another allocation of its server, replacing its
@@ -262,42 +372,90 @@ pub async fn change_allocation(
     allocation_uuid: uuid::Uuid,
 ) -> Result<(), anyhow::Error> {
     let allocation = server_allocation(state, server, allocation_uuid).await?;
-    let domain = Domain::by_uuid(&state.database, subdomain.domain_uuid)
+    if subdomain.allocation_uuid == Some(allocation.uuid) {
+        return Ok(());
+    }
+
+    let domain = Domain::by_uuid_write(&state.database, subdomain.domain_uuid)
         .await?
         .ok_or_else(|| bad_request("domain no longer exists"))?;
 
-    // render first so a broken template doesn't leave the subdomain without
-    // records
+    // Render first so a broken template doesn't leave the subdomain without
+    // records.
     let record_inputs = render_records(state, server, &domain, &subdomain.name, &allocation).await?;
-
     let provider = domain.provider_client(&state.database).await?;
-    for record in subdomain.records.iter() {
+
+    let existing_records = subdomain.records.to_vec();
+    for (idx, record) in existing_records.iter().enumerate() {
         if let Err(err) = provider.delete_record(&record.id).await {
-            tracing::warn!(
-                subdomain = %subdomain.name,
-                record = %record.id,
-                "failed to delete old dns record: {err:?}"
-            );
+            if idx > 0
+                && let Err(db_err) = subdomain
+                    .update_records(&state.database, &existing_records[idx..])
+                    .await
+            {
+                tracing::warn!(
+                    subdomain = %subdomain.uuid,
+                    "failed to persist remaining dns records after partial delete: {db_err:?}"
+                );
+            }
+            return Err(user_error(
+                format!("failed to delete old dns record: {err}"),
+                StatusCode::BAD_GATEWAY,
+            ));
         }
     }
 
-    let stored_records = create_records_at(&*provider, &record_inputs).await?;
+    let stored_records = match create_records_at(&*provider, &record_inputs).await {
+        Ok(records) => records,
+        Err(err) => {
+            if !existing_records.is_empty()
+                && let Err(db_err) = subdomain.update_records(&state.database, &[]).await
+            {
+                tracing::warn!(
+                    subdomain = %subdomain.uuid,
+                    "failed to clear stale dns records after recreation failure: {db_err:?}"
+                );
+            }
+            return Err(err);
+        }
+    };
 
-    subdomain
+    if let Err(err) = subdomain
         .update_allocation_and_records(&state.database, Some(allocation.uuid), &stored_records)
-        .await?;
+        .await
+    {
+        rollback_dns_records(&*provider, &stored_records).await;
+        return Err(err.into());
+    }
+
     Ok(())
 }
 
 /// Deletes the DNS records and the subdomain. Without `force`, a failing
-/// provider aborts with a 502 so the caller can offer a forced delete.
-pub async fn delete(state: &State, subdomain: &Subdomain, force: bool) -> Result<(), anyhow::Error> {
-    if let Some(domain) = Domain::by_uuid(&state.database, subdomain.domain_uuid).await? {
+/// provider persists any already-deleted progress and aborts with a 502 so an
+/// admin can retry cleanly or force-delete.
+pub async fn delete(
+    state: &State,
+    subdomain: &mut Subdomain,
+    force: bool,
+) -> Result<(), anyhow::Error> {
+    if let Some(domain) = Domain::by_uuid_write(&state.database, subdomain.domain_uuid).await? {
         match domain.provider_client(&state.database).await {
             Ok(provider) => {
-                for record in subdomain.records.iter() {
+                let existing_records = subdomain.records.to_vec();
+                for (idx, record) in existing_records.iter().enumerate() {
                     if let Err(err) = provider.delete_record(&record.id).await {
                         if !force {
+                            if idx > 0
+                                && let Err(db_err) = subdomain
+                                    .update_records(&state.database, &existing_records[idx..])
+                                    .await
+                            {
+                                tracing::warn!(
+                                    subdomain = %subdomain.uuid,
+                                    "failed to persist remaining dns records after partial delete: {db_err:?}"
+                                );
+                            }
                             return Err(user_error(
                                 format!("failed to delete dns record: {err}"),
                                 StatusCode::BAD_GATEWAY,
@@ -311,7 +469,12 @@ pub async fn delete(state: &State, subdomain: &Subdomain, force: bool) -> Result
                     }
                 }
             }
-            Err(err) if !force => return Err(err),
+            Err(err) if !force => {
+                return Err(user_error(
+                    format!("failed to initialize dns provider: {err}"),
+                    StatusCode::BAD_GATEWAY,
+                ));
+            }
             Err(err) => tracing::warn!(
                 subdomain = %subdomain.name,
                 "force-deleting subdomain despite provider failure: {err:?}"

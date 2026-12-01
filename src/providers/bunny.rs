@@ -1,22 +1,26 @@
-use super::{DnsProvider, DnsRecordInput, DnsRecordType, StoredRecord};
-use std::time::Duration;
+use super::{DnsProvider, DnsRecordInput, DnsRecordType, StoredRecord, http_client, validate_zone_id};
+use tokio::sync::OnceCell;
 
 const BASE: &str = "https://api.bunny.net";
 
 pub struct BunnyProvider {
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
     zone_id: String,
     key: String,
+    zone_domain: OnceCell<String>,
 }
 
 impl BunnyProvider {
     pub fn new(zone_id: &str, key: &str) -> anyhow::Result<Self> {
+        validate_zone_id("bunny", zone_id)?;
+        if key.trim().is_empty() {
+            return Err(anyhow::anyhow!("bunny: api key is empty"));
+        }
         Ok(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .build()?,
+            client: http_client(),
             zone_id: zone_id.to_string(),
             key: key.to_string(),
+            zone_domain: OnceCell::new(),
         })
     }
 
@@ -40,9 +44,12 @@ impl BunnyProvider {
         Ok(response.json().await?)
     }
 
-    /// Fetches the zone's domain name (used for verify and relativizing names).
+    /// Fetches and caches the zone's domain name (used for verify and relativizing names).
     async fn zone_domain(&self) -> anyhow::Result<String> {
-        parse_zone_domain(&self.zone().await?)
+        self.zone_domain
+            .get_or_try_init(|| async { parse_zone_domain(&self.zone().await?) })
+            .await
+            .cloned()
     }
 
     /// Extracts the `Message` field from a failed Bunny response.
@@ -84,8 +91,8 @@ fn parse_zone_domain(zone: &serde_json::Value) -> anyhow::Result<String> {
 /// Whether a `GET /dnszone/{zone}` response has a record of any type named
 /// `fqdn`. Bunny lists records with zone-relative names.
 pub(crate) fn zone_has_name(zone: &serde_json::Value, fqdn: &str) -> anyhow::Result<bool> {
-    let domain = parse_zone_domain(zone)?.to_ascii_lowercase();
-    let name = relative_name(&fqdn.to_ascii_lowercase(), &domain);
+    let domain = parse_zone_domain(zone)?;
+    let name = relative_name(fqdn, &domain);
     let records = zone["Records"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("bunny: zone response missing Records"))?;
@@ -97,17 +104,49 @@ pub(crate) fn zone_has_name(zone: &serde_json::Value, fqdn: &str) -> anyhow::Res
     }))
 }
 
-/// Converts an FQDN into a Bunny zone-relative record name. The zone apex is
-/// represented by an empty name.
+/// Returns the first FQDN in `fqdns` that already has any record in `zone`.
+pub(crate) fn zone_first_in_use(
+    zone: &serde_json::Value,
+    fqdns: &[&str],
+) -> anyhow::Result<Option<String>> {
+    let domain = parse_zone_domain(zone)?;
+    let records = zone["Records"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("bunny: zone response missing Records"))?;
+
+    for &fqdn in fqdns {
+        let name = relative_name(fqdn, &domain);
+        if records.iter().any(|record| {
+            record["Name"]
+                .as_str()
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(&name))
+        }) {
+            return Ok(Some(fqdn.to_string()));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Converts an FQDN into a Bunny zone-relative record name (case-insensitive,
+/// ignoring trailing dots). The zone apex is represented by an empty name.
 pub(crate) fn relative_name(fqdn: &str, zone_domain: &str) -> String {
-    if fqdn == zone_domain {
+    let fqdn = fqdn.trim_end_matches('.');
+    let zone = zone_domain.trim_end_matches('.');
+
+    if fqdn.eq_ignore_ascii_case(zone) {
         return String::new();
     }
 
-    match fqdn.strip_suffix(&format!(".{zone_domain}")) {
-        Some(relative) => relative.to_string(),
-        None => fqdn.to_string(),
+    if !zone.is_empty() && fqdn.len() > zone.len() + 1 {
+        let split_at = fqdn.len() - zone.len();
+        let bytes = fqdn.as_bytes();
+        if bytes[split_at..].eq_ignore_ascii_case(zone.as_bytes()) && bytes[split_at - 1] == b'.' {
+            return fqdn[..split_at - 1].to_string();
+        }
     }
+
+    fqdn.to_string()
 }
 
 /// Request body for `PUT /dnszone/{zone}/records`. Split out so it can be
@@ -134,7 +173,21 @@ impl DnsProvider for BunnyProvider {
     }
 
     async fn name_in_use(&self, fqdn: &str) -> anyhow::Result<bool> {
-        zone_has_name(&self.zone().await?, fqdn)
+        let zone = self.zone().await?;
+        if let Ok(domain) = parse_zone_domain(&zone) {
+            let _ = self.zone_domain.set(domain);
+        }
+        zone_has_name(&zone, fqdn)
+    }
+
+    async fn names_in_use(&self, fqdns: &[&str]) -> anyhow::Result<Option<String>> {
+        if fqdns.is_empty() {
+            return Ok(None);
+        }
+        let zone = self.zone().await?;
+        let domain = parse_zone_domain(&zone)?;
+        let _ = self.zone_domain.set(domain);
+        zone_first_in_use(&zone, fqdns)
     }
 
     async fn create_record(&self, record: &DnsRecordInput) -> anyhow::Result<StoredRecord> {
@@ -170,7 +223,7 @@ impl DnsProvider for BunnyProvider {
         let response = self
             .request(
                 reqwest::Method::DELETE,
-                &format!("/dnszone/{}/records/{id}", self.zone_id),
+                &format!("/dnszone/{}/records/{}", self.zone_id, urlencoding::encode(id)),
             )
             .send()
             .await?;
@@ -188,10 +241,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relative_name_strips_zone() {
+    fn constructor_validates_zone_id_and_key() {
+        assert!(BunnyProvider::new("12345", "secret").is_ok());
+        assert!(BunnyProvider::new("not-a-number", "secret").is_err());
+        assert!(BunnyProvider::new("123/45", "secret").is_err());
+        assert!(BunnyProvider::new("12345", "   ").is_err());
+    }
+
+    #[test]
+    fn relative_name_strips_zone_case_insensitively_and_trims_dots() {
         assert_eq!(relative_name("mc.example.com", "example.com"), "mc");
+        assert_eq!(relative_name("mc.example.com", "Example.com"), "mc");
+        assert_eq!(relative_name("mc.EXAMPLE.com.", "example.com."), "mc");
         assert_eq!(
-            relative_name("_minecraft._tcp.mc.example.com", "example.com"),
+            relative_name("_minecraft._tcp.mc.example.com", "Example.COM"),
             "_minecraft._tcp.mc"
         );
     }
@@ -199,15 +262,20 @@ mod tests {
     #[test]
     fn relative_name_apex_is_empty() {
         assert_eq!(relative_name("example.com", "example.com"), "");
+        assert_eq!(relative_name("Example.COM.", "example.com"), "");
     }
 
     #[test]
     fn relative_name_foreign_is_untouched() {
         assert_eq!(relative_name("mc.other.net", "example.com"), "mc.other.net");
+        assert_eq!(
+            relative_name("notexample.com", "example.com"),
+            "notexample.com"
+        );
     }
 
     #[test]
-    fn zone_has_name_matches_any_type_case_insensitively() {
+    fn zone_has_name_and_batched_check_match_case_insensitively() {
         let zone = serde_json::json!({
             "Domain": "Example.com",
             "Records": [
@@ -222,6 +290,20 @@ mod tests {
         assert!(zone_has_name(&zone, "_minecraft._tcp.play.example.com").unwrap());
         assert!(!zone_has_name(&zone, "play.example.com").unwrap());
         assert!(!zone_has_name(&zone, "mc.example.com").unwrap());
+
+        assert_eq!(
+            zone_first_in_use(
+                &zone,
+                &["mc.example.com", "_minecraft._tcp.play.example.com"]
+            )
+            .unwrap(),
+            Some("_minecraft._tcp.play.example.com".to_string())
+        );
+        assert_eq!(
+            zone_first_in_use(&zone, &["mc.example.com", "play.example.com"]).unwrap(),
+            None
+        );
+
         let no_records = serde_json::json!({ "Domain": "example.com" });
         assert!(zone_has_name(&no_records, "mc.example.com").is_err());
     }
@@ -238,7 +320,7 @@ mod tests {
             weight: 0,
             port: 0,
         };
-        let body = create_body(&record, "example.com");
+        let body = create_body(&record, "Example.com");
         assert_eq!(body["Type"], 0);
         assert_eq!(body["Name"], "mc");
         assert_eq!(body["Value"], "203.0.113.10");

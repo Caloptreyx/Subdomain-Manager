@@ -43,13 +43,13 @@ mod get {
         permissions: GetPermissionManager,
         Query(params): Query<PaginationParamsWithSearch>,
     ) -> ApiResponseResult {
+        permissions.has_admin_permission("subdomains.read")?;
+
         if let Err(errors) = shared::utils::validate_data(&params) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
-
-        permissions.has_admin_permission("subdomains.read")?;
 
         let subdomains = Subdomain::all_with_pagination(
             &state.database,
@@ -133,13 +133,13 @@ mod post {
         activity_logger: GetAdminActivityLogger,
         shared::Payload(data): shared::Payload<Payload>,
     ) -> ApiResponseResult {
+        permissions.has_admin_permission("subdomains.manage")?;
+
         if let Err(errors) = shared::utils::validate_data(&data) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
-
-        permissions.has_admin_permission("subdomains.manage")?;
 
         let server = match Server::by_uuid_optional(&state.database, data.server_uuid).await? {
             Some(server) => server,
@@ -163,14 +163,14 @@ mod post {
         )
         .await?;
 
-        let api_subdomain = Subdomain::by_uuid_joined(&state.database, subdomain.uuid)
+        let api_subdomain = Subdomain::by_uuid_joined_write(&state.database, subdomain.uuid)
             .await?
             .ok_or_else(|| anyhow::anyhow!("subdomain not found after creation"))?
             .into_api();
 
         activity_logger
             .log(
-                "settings:extensions:subdomains.create",
+                "subdomains:subdomain.create",
                 serde_json::json!({
                     "uuid": subdomain.uuid,
                     "fqdn": api_subdomain.subdomain.fqdn,
@@ -229,14 +229,14 @@ mod patch {
         let previous = subdomain.allocation_uuid;
         service::change_allocation(&state, &server, &mut subdomain, data.allocation_uuid).await?;
 
-        let api_subdomain = Subdomain::by_uuid_joined(&state.database, subdomain.uuid)
+        let api_subdomain = Subdomain::by_uuid_joined_write(&state.database, subdomain.uuid)
             .await?
             .ok_or_else(|| anyhow::anyhow!("subdomain not found after update"))?
             .into_api();
 
         activity_logger
             .log(
-                "settings:extensions:subdomains.update",
+                "subdomains:subdomain.update",
                 serde_json::json!({
                     "uuid": subdomain.uuid,
                     "fqdn": api_subdomain.subdomain.fqdn,
@@ -292,12 +292,12 @@ mod delete {
     ) -> ApiResponseResult {
         permissions.has_admin_permission("subdomains.manage")?;
 
-        let (subdomain, server) = super::load(&state, uuid).await?;
-        service::delete(&state, &subdomain, params.force).await?;
+        let (mut subdomain, server) = super::load(&state, uuid).await?;
+        service::delete(&state, &mut subdomain, params.force).await?;
 
         activity_logger
             .log(
-                "settings:extensions:subdomains.delete",
+                "subdomains:subdomain.delete",
                 serde_json::json!({
                     "uuid": subdomain.uuid,
                     "name": subdomain.name,

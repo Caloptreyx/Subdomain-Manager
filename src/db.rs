@@ -6,6 +6,38 @@ use sqlx::types::Json;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub fn is_pg_error_code(err: &sqlx::Error, code: &str) -> bool {
+    matches!(err, sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some(code))
+}
+
+pub fn is_unique_violation(err: &sqlx::Error) -> bool {
+    is_pg_error_code(err, "23505")
+}
+
+pub fn is_unique_violation_anyhow(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<sqlx::Error>()
+        .is_some_and(is_unique_violation)
+}
+
+pub fn is_foreign_key_violation(err: &sqlx::Error) -> bool {
+    is_pg_error_code(err, "23503")
+}
+
+/// Escapes `LIKE`/`ILIKE` wildcards (`\`, `%`, `_`) using `\` as the escape character.
+pub(crate) fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// A configured DNS zone (e.g. a Cloudflare zone or Bunny DNS zone) that
 /// subdomains can be created under.
 #[derive(sqlx::FromRow, Clone)]
@@ -30,10 +62,13 @@ impl Domain {
         crate::providers::build(&self.provider, &self.zone_id, &credential)
     }
 
-    pub async fn by_uuid(database: &Database, uuid: Uuid) -> Result<Option<Self>, sqlx::Error> {
+    pub async fn by_uuid_write(
+        database: &Database,
+        uuid: Uuid,
+    ) -> Result<Option<Self>, sqlx::Error> {
         sqlx::query_as::<_, Self>("SELECT * FROM dev_caloptreyx_subdomains_domains WHERE uuid = $1")
             .bind(uuid)
-            .fetch_optional(database.read())
+            .fetch_optional(database.write())
             .await
     }
 
@@ -88,24 +123,17 @@ impl Domain {
         credential: Option<&str>,
         enabled: Option<bool>,
     ) -> Result<(), anyhow::Error> {
-        if let Some(domain) = domain {
-            self.domain = domain.to_string();
-        }
-        if let Some(provider) = provider {
-            self.provider = provider.to_string();
-        }
-        if let Some(zone_id) = zone_id {
-            self.zone_id = zone_id.to_string();
-        }
-        if let Some(credential) = credential {
-            self.credential = database
+        let next_domain = domain.unwrap_or(&self.domain);
+        let next_provider = provider.unwrap_or(&self.provider);
+        let next_zone_id = zone_id.unwrap_or(&self.zone_id);
+        let next_credential = match credential {
+            Some(credential) => database
                 .encrypt_base64(credential.to_string())
                 .await?
-                .to_string();
-        }
-        if let Some(enabled) = enabled {
-            self.enabled = enabled;
-        }
+                .to_string(),
+            None => self.credential.clone(),
+        };
+        let next_enabled = enabled.unwrap_or(self.enabled);
 
         sqlx::query(
             "UPDATE dev_caloptreyx_subdomains_domains
@@ -113,14 +141,30 @@ impl Domain {
              WHERE uuid = $1",
         )
         .bind(self.uuid)
-        .bind(&self.domain)
-        .bind(&self.provider)
-        .bind(&self.zone_id)
-        .bind(&self.credential)
-        .bind(self.enabled)
+        .bind(next_domain)
+        .bind(next_provider)
+        .bind(next_zone_id)
+        .bind(&next_credential)
+        .bind(next_enabled)
         .execute(database.write())
         .await?;
 
+        self.domain = next_domain.to_string();
+        self.provider = next_provider.to_string();
+        self.zone_id = next_zone_id.to_string();
+        self.credential = next_credential;
+        self.enabled = next_enabled;
+
+        Ok(())
+    }
+
+    pub async fn set_enabled(&mut self, database: &Database, enabled: bool) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE dev_caloptreyx_subdomains_domains SET enabled = $2 WHERE uuid = $1")
+            .bind(self.uuid)
+            .bind(enabled)
+            .execute(database.write())
+            .await?;
+        self.enabled = enabled;
         Ok(())
     }
 
@@ -177,6 +221,12 @@ const SUBDOMAIN_JOIN_FROM: &str = "
     LEFT JOIN server_allocations sa ON sa.uuid = s.allocation_uuid
     LEFT JOIN node_allocations na ON na.uuid = sa.allocation_uuid";
 
+const SUBDOMAIN_SEARCH_WHERE: &str = "
+    WHERE ($1::text IS NULL
+       OR s.name ILIKE '%' || $1 || '%' ESCAPE '\\'
+       OR d.domain ILIKE '%' || $1 || '%' ESCAPE '\\'
+       OR sv.name ILIKE '%' || $1 || '%' ESCAPE '\\')";
+
 impl Subdomain {
     pub async fn by_uuid(database: &Database, uuid: Uuid) -> Result<Option<Self>, sqlx::Error> {
         sqlx::query_as::<_, Self>(
@@ -187,9 +237,8 @@ impl Subdomain {
         .await
     }
 
-    /// Joined lookup used by routes so domain/allocation data is available
-    /// without extra queries.
-    pub async fn by_uuid_joined(
+    /// Joined lookup on the write pool for read-after-write replica safety.
+    pub async fn by_uuid_joined_write(
         database: &Database,
         uuid: Uuid,
     ) -> Result<Option<JoinedSubdomain>, sqlx::Error> {
@@ -197,7 +246,7 @@ impl Subdomain {
             "SELECT {SUBDOMAIN_JOIN_COLUMNS} {SUBDOMAIN_JOIN_FROM} WHERE s.uuid = $1"
         )))
         .bind(uuid)
-        .fetch_optional(database.read())
+        .fetch_optional(database.write())
         .await
     }
 
@@ -238,38 +287,38 @@ impl Subdomain {
             }
         }
 
+        let escaped_search = search.map(escape_like);
+
         let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
             "SELECT {SUBDOMAIN_JOIN_COLUMNS}, COUNT(*) OVER() AS total {SUBDOMAIN_JOIN_FROM}
-             WHERE ($1::text IS NULL
-                OR s.name ILIKE '%' || $1 || '%'
-                OR d.domain ILIKE '%' || $1 || '%'
-                OR sv.name ILIKE '%' || $1 || '%')
+             {SUBDOMAIN_SEARCH_WHERE}
              ORDER BY s.created LIMIT $2 OFFSET $3"
         )))
-        .bind(search)
+        .bind(escaped_search.as_deref())
         .bind(per_page)
         .bind(per_page * (page - 1))
         .fetch_all(database.read())
         .await?;
 
+        let total = if let Some(first) = rows.first() {
+            first.total
+        } else if page > 1 {
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) {SUBDOMAIN_JOIN_FROM} {SUBDOMAIN_SEARCH_WHERE}"
+            )))
+            .bind(escaped_search.as_deref())
+            .fetch_one(database.read())
+            .await?
+        } else {
+            0
+        };
+
         Ok(shared::models::Pagination {
-            total: rows.first().map(|row| row.total).unwrap_or(0),
+            total,
             per_page,
             page,
             data: rows.into_iter().map(|row| row.inner.into_api()).collect(),
         })
-    }
-
-    pub async fn count_by_server_uuid(
-        database: &Database,
-        server_uuid: Uuid,
-    ) -> Result<i64, sqlx::Error> {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM dev_caloptreyx_subdomains_subdomains WHERE server_uuid = $1",
-        )
-        .bind(server_uuid)
-        .fetch_one(database.read())
-        .await
     }
 
     /// Subdomain count per domain, for the admin domain listing.
@@ -293,11 +342,11 @@ impl Subdomain {
             "SELECT COUNT(*) FROM dev_caloptreyx_subdomains_subdomains WHERE domain_uuid = $1",
         )
         .bind(domain_uuid)
-        .fetch_one(database.read())
+        .fetch_one(database.write())
         .await
     }
 
-    pub async fn all_by_domain_uuid(
+    pub async fn all_by_domain_uuid_write(
         database: &Database,
         domain_uuid: Uuid,
     ) -> Result<Vec<Self>, sqlx::Error> {
@@ -305,71 +354,23 @@ impl Subdomain {
             "SELECT * FROM dev_caloptreyx_subdomains_subdomains WHERE domain_uuid = $1",
         )
         .bind(domain_uuid)
-        .fetch_all(database.read())
+        .fetch_all(database.write())
         .await
     }
 
-    /// Plain rows for a server (used by the delete hook where join data is
-    /// not needed).
-    pub async fn all_by_server_uuid_plain(
+    pub async fn update_records(
+        &mut self,
         database: &Database,
-        server_uuid: Uuid,
-    ) -> Result<Vec<Self>, sqlx::Error> {
-        sqlx::query_as::<_, Self>(
-            "SELECT * FROM dev_caloptreyx_subdomains_subdomains WHERE server_uuid = $1",
-        )
-        .bind(server_uuid)
-        .fetch_all(database.read())
-        .await
-    }
-
-    pub async fn all_by_allocation_uuid(
-        database: &Database,
-        allocation_uuid: Uuid,
-    ) -> Result<Vec<Self>, sqlx::Error> {
-        sqlx::query_as::<_, Self>(
-            "SELECT * FROM dev_caloptreyx_subdomains_subdomains WHERE allocation_uuid = $1",
-        )
-        .bind(allocation_uuid)
-        .fetch_all(database.read())
-        .await
-    }
-
-    pub async fn by_domain_and_name(
-        database: &Database,
-        domain_uuid: Uuid,
-        name: &str,
-    ) -> Result<Option<Self>, sqlx::Error> {
-        sqlx::query_as::<_, Self>(
-            "SELECT * FROM dev_caloptreyx_subdomains_subdomains
-             WHERE domain_uuid = $1 AND name = $2",
-        )
-        .bind(domain_uuid)
-        .bind(name)
-        .fetch_optional(database.read())
-        .await
-    }
-
-    pub async fn insert(
-        database: &Database,
-        server_uuid: Uuid,
-        domain_uuid: Uuid,
-        allocation_uuid: Option<Uuid>,
-        name: &str,
         records: &[StoredRecord],
-    ) -> Result<Self, sqlx::Error> {
-        sqlx::query_as::<_, Self>(
-            "INSERT INTO dev_caloptreyx_subdomains_subdomains
-                 (server_uuid, domain_uuid, allocation_uuid, name, records)
-             VALUES ($1, $2, $3, $4, $5) RETURNING *",
-        )
-        .bind(server_uuid)
-        .bind(domain_uuid)
-        .bind(allocation_uuid)
-        .bind(name)
-        .bind(Json(records))
-        .fetch_one(database.write())
-        .await
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE dev_caloptreyx_subdomains_subdomains SET records = $2 WHERE uuid = $1")
+            .bind(self.uuid)
+            .bind(Json(records))
+            .execute(database.write())
+            .await?;
+
+        self.records = Json(records.to_vec());
+        Ok(())
     }
 
     pub async fn update_allocation_and_records(
@@ -393,12 +394,12 @@ impl Subdomain {
         Ok(())
     }
 
-    pub async fn delete_by_domain_uuid(
-        database: &Database,
-        domain_uuid: Uuid,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM dev_caloptreyx_subdomains_subdomains WHERE domain_uuid = $1")
-            .bind(domain_uuid)
+    pub async fn delete_by_uuids(database: &Database, uuids: &[Uuid]) -> Result<(), sqlx::Error> {
+        if uuids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query("DELETE FROM dev_caloptreyx_subdomains_subdomains WHERE uuid = ANY($1)")
+            .bind(uuids)
             .execute(database.write())
             .await?;
         Ok(())
@@ -409,6 +410,150 @@ impl Subdomain {
             .bind(self.uuid)
             .execute(database.write())
             .await?;
+        Ok(())
+    }
+}
+
+/// Durable DNS record cleanup job queued inside server/allocation delete
+/// transactions and drained asynchronously with exponential backoff.
+#[derive(sqlx::FromRow, Clone)]
+pub struct CleanupJob {
+    pub id: i64,
+    pub domain_uuid: Uuid,
+    pub records: Json<Vec<StoredRecord>>,
+    pub attempts: i32,
+}
+
+impl CleanupJob {
+    /// Enqueues all non-empty DNS record sets for a server being deleted inside
+    /// the caller's transaction.
+    pub async fn enqueue_for_server_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        server_uuid: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO dev_caloptreyx_subdomains_cleanup (domain_uuid, records)
+             SELECT domain_uuid, records
+             FROM dev_caloptreyx_subdomains_subdomains
+             WHERE server_uuid = $1 AND jsonb_array_length(records) > 0",
+        )
+        .bind(server_uuid)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Enqueues DNS records for subdomains bound to `allocation_uuid` and clears
+    /// their allocation/records inside the caller's transaction.
+    pub async fn enqueue_and_clear_for_allocation_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        allocation_uuid: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO dev_caloptreyx_subdomains_cleanup (domain_uuid, records)
+             SELECT domain_uuid, records
+             FROM dev_caloptreyx_subdomains_subdomains
+             WHERE allocation_uuid = $1 AND jsonb_array_length(records) > 0",
+        )
+        .bind(allocation_uuid)
+        .execute(&mut **tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE dev_caloptreyx_subdomains_subdomains
+             SET allocation_uuid = NULL, records = '[]'::jsonb
+             WHERE allocation_uuid = $1",
+        )
+        .bind(allocation_uuid)
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Atomically enqueues DNS records and detaches all subdomains of a
+    /// transferred server.
+    pub async fn enqueue_and_clear_for_server_transfer(
+        database: &Database,
+        server_uuid: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = database.write().begin().await?;
+
+        sqlx::query(
+            "INSERT INTO dev_caloptreyx_subdomains_cleanup (domain_uuid, records)
+             SELECT domain_uuid, records
+             FROM dev_caloptreyx_subdomains_subdomains
+             WHERE server_uuid = $1 AND jsonb_array_length(records) > 0",
+        )
+        .bind(server_uuid)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE dev_caloptreyx_subdomains_subdomains
+             SET allocation_uuid = NULL, records = '[]'::jsonb
+             WHERE server_uuid = $1",
+        )
+        .bind(server_uuid)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await
+    }
+
+    pub async fn count_by_domain_uuid(
+        database: &Database,
+        domain_uuid: Uuid,
+    ) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM dev_caloptreyx_subdomains_cleanup WHERE domain_uuid = $1",
+        )
+        .bind(domain_uuid)
+        .fetch_one(database.write())
+        .await
+    }
+
+    pub async fn due(database: &Database, limit: i64) -> Result<Vec<Self>, sqlx::Error> {
+        sqlx::query_as::<_, Self>(
+            "SELECT id, domain_uuid, records, attempts
+             FROM dev_caloptreyx_subdomains_cleanup
+             WHERE next_attempt <= now()
+             ORDER BY next_attempt ASC, id ASC
+             LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(database.write())
+        .await
+    }
+
+    pub async fn delete(database: &Database, id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM dev_caloptreyx_subdomains_cleanup WHERE id = $1")
+            .bind(id)
+            .execute(database.write())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn reschedule(
+        database: &Database,
+        id: i64,
+        records: &[StoredRecord],
+        attempts: i32,
+        last_error: &str,
+        next_attempt: DateTime<Utc>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE dev_caloptreyx_subdomains_cleanup
+             SET records = $2, attempts = $3, last_error = $4, next_attempt = $5
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(Json(records))
+        .bind(attempts)
+        .bind(last_error)
+        .bind(next_attempt)
+        .execute(database.write())
+        .await?;
         Ok(())
     }
 }
@@ -549,5 +694,17 @@ impl JoinedSubdomain {
             records: self.api_records(),
             created: self.created,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_like;
+
+    #[test]
+    fn escape_like_escapes_wildcards_and_backslash() {
+        assert_eq!(escape_like("plain-text.com"), "plain-text.com");
+        assert_eq!(escape_like("100%_test\\a"), "100\\%\\_test\\\\a");
+        assert_eq!(escape_like(""), "");
     }
 }

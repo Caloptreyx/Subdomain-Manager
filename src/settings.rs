@@ -4,9 +4,17 @@ use shared::extensions::settings::{
     ExtensionSettings, SettingsDeserializeExt, SettingsDeserializer, SettingsSerializeExt,
     SettingsSerializer,
 };
+use std::sync::LazyLock;
 use utoipa::ToSchema;
 
 use crate::providers::DnsRecordType;
+
+/// Maximum compiled regex size (1 MiB) to guard against pathological patterns.
+pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+static SRV_LABEL_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new("^_[a-z0-9-]+$").expect("invalid srv label regex")
+});
 
 /// A template describing one DNS record to create when a subdomain is added.
 /// Strings may contain `{name}`, `{domain}`, `{fqdn}`, `{ip}`, `{port}`,
@@ -23,12 +31,12 @@ pub enum RecordTemplate {
         name: String,
         #[garde(skip)]
         proxied: bool,
-        #[garde(skip)]
-        #[schema(minimum = 0)]
+        #[garde(range(max = 86_400))]
+        #[schema(minimum = 0, maximum = 86_400)]
         ttl: u32,
     },
     /// Creates an SRV record named `{service}.{protocol}.{name}.{domain}`
-    /// pointing at `{fqdn}` on the allocation's port.
+    /// pointing at `{fqdn}` (or the hostname alias directly) on the allocation's port.
     Srv {
         #[garde(length(chars, min = 1, max = 63))]
         #[schema(min_length = 1, max_length = 63)]
@@ -40,8 +48,8 @@ pub enum RecordTemplate {
         priority: u16,
         #[garde(skip)]
         weight: u16,
-        #[garde(skip)]
-        #[schema(minimum = 0)]
+        #[garde(range(max = 86_400))]
+        #[schema(minimum = 0, maximum = 86_400)]
         ttl: u32,
     },
     /// Creates a record of an explicit type with a rendered name and content.
@@ -54,10 +62,58 @@ pub enum RecordTemplate {
         #[garde(length(chars, min = 1, max = 1024))]
         #[schema(min_length = 1, max_length = 1024)]
         content: String,
-        #[garde(skip)]
-        #[schema(minimum = 0)]
+        #[garde(range(max = 86_400))]
+        #[schema(minimum = 0, maximum = 86_400)]
         ttl: u32,
     },
+}
+
+/// Validates semantic rules for a list of record templates.
+pub fn validate_record_templates(scope: &str, templates: &[RecordTemplate]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (index, template) in templates.iter().enumerate() {
+        let label = format!("{scope}[{index}]");
+        match template {
+            RecordTemplate::Address { name, .. } => {
+                if name.trim().is_empty() || name.chars().any(char::is_whitespace) {
+                    errors.push(format!("{label}.name must not be empty or contain whitespace"));
+                }
+            }
+            RecordTemplate::Srv {
+                service, protocol, ..
+            } => {
+                if !SRV_LABEL_REGEX.is_match(service) {
+                    errors.push(format!(
+                        "{label}.service `{service}` must match ^_[a-z0-9-]+$"
+                    ));
+                }
+                if !SRV_LABEL_REGEX.is_match(protocol) {
+                    errors.push(format!(
+                        "{label}.protocol `{protocol}` must match ^_[a-z0-9-]+$"
+                    ));
+                }
+            }
+            RecordTemplate::Custom {
+                record_type,
+                name,
+                content,
+                ..
+            } => {
+                if *record_type == DnsRecordType::SRV {
+                    errors.push(format!(
+                        "{label}.record_type cannot be SRV; use the `srv` template kind"
+                    ));
+                }
+                if name.trim().is_empty() || name.chars().any(char::is_whitespace) {
+                    errors.push(format!("{label}.name must not be empty or contain whitespace"));
+                }
+                if content.trim().is_empty() {
+                    errors.push(format!("{label}.content must not be empty"));
+                }
+            }
+        }
+    }
+    errors
 }
 
 /// Per-egg record template overrides.
@@ -65,7 +121,7 @@ pub enum RecordTemplate {
 pub struct EggRecords {
     #[garde(skip)]
     pub egg_uuid: uuid::Uuid,
-    #[garde(dive)]
+    #[garde(length(max = 20), dive)]
     pub records: Vec<RecordTemplate>,
 }
 
@@ -75,14 +131,14 @@ pub struct EggRecords {
 pub struct NestRecords {
     #[garde(skip)]
     pub nest_uuid: uuid::Uuid,
-    #[garde(dive)]
+    #[garde(length(max = 20), dive)]
     pub records: Vec<RecordTemplate>,
 }
 
 #[derive(ToSchema, Validate, Serialize, Deserialize, Clone)]
 pub struct ExtensionSettingsData {
     /// Regexes matched case-insensitively against requested subdomain names.
-    #[garde(inner(length(chars, min = 1, max = 255)))]
+    #[garde(length(max = 100), inner(length(chars, min = 1, max = 255)))]
     pub blacklist: Vec<String>,
     /// Subdomain limit applied to new servers when the create payload does
     /// not carry `feature_limits.subdomains`.
@@ -90,14 +146,14 @@ pub struct ExtensionSettingsData {
     #[schema(minimum = 0)]
     pub default_limit: i32,
     /// Record templates used for servers without an egg or nest override.
-    #[garde(dive)]
+    #[garde(length(max = 20), dive)]
     pub default_records: Vec<RecordTemplate>,
     /// Per-nest record template overrides.
-    #[garde(dive)]
+    #[garde(length(max = 100), dive)]
     #[serde(default)]
     pub nest_records: Vec<NestRecords>,
     /// Per-egg record template overrides; these win over nest overrides.
-    #[garde(dive)]
+    #[garde(length(max = 200), dive)]
     pub egg_records: Vec<EggRecords>,
 }
 
@@ -132,14 +188,16 @@ impl Default for ExtensionSettingsData {
 }
 
 impl ExtensionSettingsData {
-    /// Compiles the configured blacklist patterns. Invalid patterns are
-    /// skipped here - they are rejected at write time by the settings route.
+    /// Compiles the configured blacklist patterns with a size limit. Invalid
+    /// patterns are skipped here - they are rejected at write time by the
+    /// settings route.
     pub fn compiled_blacklist(&self) -> Vec<regex::Regex> {
         self.blacklist
             .iter()
             .filter_map(|pattern| {
                 regex::RegexBuilder::new(pattern)
                     .case_insensitive(true)
+                    .size_limit(REGEX_SIZE_LIMIT)
                     .build()
                     .ok()
             })
@@ -276,5 +334,53 @@ mod tests {
                 .records_for(uuid::Uuid::from_u128(2), nest)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn validate_record_templates_enforces_semantic_rules() {
+        assert!(validate_record_templates(
+            "default_records",
+            &ExtensionSettingsData::default().default_records
+        )
+        .is_empty());
+
+        let bad = vec![
+            RecordTemplate::Address {
+                name: "bad name".to_string(),
+                proxied: false,
+                ttl: 0,
+            },
+            RecordTemplate::Srv {
+                service: "minecraft".to_string(),
+                protocol: "_TCP".to_string(),
+                priority: 0,
+                weight: 5,
+                ttl: 0,
+            },
+            RecordTemplate::Custom {
+                record_type: DnsRecordType::SRV,
+                name: "   ".to_string(),
+                content: "   ".to_string(),
+                ttl: 0,
+            },
+        ];
+
+        let errors = validate_record_templates("default_records", &bad);
+        assert_eq!(errors.len(), 6);
+    }
+
+    #[test]
+    fn garde_caps_collection_sizes() {
+        let too_many_blacklist = ExtensionSettingsData {
+            blacklist: vec!["^a$".to_string(); 101],
+            ..Default::default()
+        };
+        assert!(too_many_blacklist.validate().is_err());
+
+        let too_many_records = ExtensionSettingsData {
+            default_records: vec![address("{name}"); 21],
+            ..Default::default()
+        };
+        assert!(too_many_records.validate().is_err());
     }
 }
