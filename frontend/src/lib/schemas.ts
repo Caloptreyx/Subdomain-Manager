@@ -4,16 +4,16 @@ export const recordTemplateAddressSchema = z.object({
   kind: z.literal('address'),
   name: z.string(),
   proxied: z.boolean(),
-  ttl: z.number().int().min(0),
+  ttl: z.number().int().min(0).max(86400),
 });
 
 export const recordTemplateSrvSchema = z.object({
   kind: z.literal('srv'),
   service: z.string(),
   protocol: z.string(),
-  priority: z.number().int().min(0),
-  weight: z.number().int().min(0),
-  ttl: z.number().int().min(0),
+  priority: z.number().int().min(0).max(65535),
+  weight: z.number().int().min(0).max(65535),
+  ttl: z.number().int().min(0).max(86400),
 });
 
 export const recordTemplateCustomSchema = z.object({
@@ -21,7 +21,7 @@ export const recordTemplateCustomSchema = z.object({
   recordType: z.enum(['A', 'AAAA', 'CNAME', 'TXT']),
   name: z.string(),
   content: z.string(),
-  ttl: z.number().int().min(0),
+  ttl: z.number().int().min(0).max(86400),
 });
 
 export const recordTemplateSchema = z.discriminatedUnion('kind', [
@@ -103,9 +103,11 @@ export const adminSubdomainSchema = subdomainSchema.extend({
 
 export type AdminSubdomain = z.infer<typeof adminSubdomainSchema>;
 
-export const serverFeatureLimitsExtensionSchema = z.object({
-  subdomains: z.number().int().min(0),
-});
+export function formatAllocationAddress(ip: string, ipAlias: string | null, port: number): string {
+  const host = (ipAlias ?? ip).trim();
+  const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `${bracketed}:${port}`;
+}
 
 export const SUBDOMAIN_NAME_REGEX = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 

@@ -14,7 +14,7 @@ import Text from '@/elements/typography/Text.tsx';
 import { useToast } from '@/providers/ToastProvider.tsx';
 import { useTranslations } from '@/providers/TranslationProvider.tsx';
 import createSubdomain from '../../../api/server/createSubdomain.ts';
-import AllocationSelect from '../../../components/AllocationSelect.tsx';
+import AllocationSelect, { type AllocationOptionSeed } from '../../../components/AllocationSelect.tsx';
 import { domainRefSchema, SUBDOMAIN_NAME_REGEX } from '../../../lib/schemas.ts';
 import { useExtTranslations } from '../../../translations.ts';
 
@@ -22,12 +22,14 @@ export default function SubdomainCreateModal({
   serverUuid,
   domains,
   allocationUuid: initialAllocationUuid,
+  initialAllocation = null,
   onCreated,
   ...props
 }: ModalProps & {
   serverUuid: string;
   domains: z.infer<typeof domainRefSchema>[];
   allocationUuid?: string;
+  initialAllocation?: AllocationOptionSeed | null;
   onCreated: () => void;
 }) {
   const { t: tExt, tReact: tExtReact } = useExtTranslations();
@@ -47,7 +49,7 @@ export default function SubdomainCreateModal({
     } else if (initialAllocationUuid) {
       setAllocationUuid(initialAllocationUuid);
     }
-  }, [props.opened]);
+  }, [props.opened, initialAllocationUuid]);
 
   const normalizedName = name.trim().toLowerCase();
   const nameValid = SUBDOMAIN_NAME_REGEX.test(normalizedName);
@@ -57,13 +59,14 @@ export default function SubdomainCreateModal({
   );
 
   const doCreate = async () => {
+    if (!domainUuid || !nameValid || !allocationUuid || loading) return;
     setLoading(true);
 
     try {
       await createSubdomain(serverUuid, {
-        domainUuid: domainUuid ?? '',
+        domainUuid,
         name: normalizedName,
-        allocationUuid: allocationUuid ?? '',
+        allocationUuid,
       });
       addToast(tExt('pages.server.subdomains.toast.created', {}), 'success');
       onCreated();
@@ -118,6 +121,7 @@ export default function SubdomainCreateModal({
           withAsterisk
           label={tExt('pages.server.subdomains.modal.create.allocation', {})}
           serverUuid={serverUuid}
+          selectedAllocation={initialAllocation}
           value={allocationUuid}
           onChange={setAllocationUuid}
         />

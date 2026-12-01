@@ -76,6 +76,7 @@ export default function AllocationSubdomainAction({
       serverUuid={server.uuid}
       domains={data?.domains ?? []}
       allocationUuid={allocation.uuid}
+      initialAllocation={allocation}
       onCreated={refetch}
     />
   );

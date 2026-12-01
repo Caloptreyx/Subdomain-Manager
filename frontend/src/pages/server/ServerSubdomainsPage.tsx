@@ -34,7 +34,7 @@ export default function ServerSubdomainsPage() {
   const limit = data?.limit ?? 0;
   const noDomains = (data?.domains.length ?? 0) === 0;
   const limitReached = count >= limit;
-  const createDisabled = limitReached || noDomains;
+  const createDisabled = isLoading || !data || limitReached || noDomains;
   const disabledReason = noDomains
     ? tExt('pages.server.subdomains.tooltip.noDomains', {})
     : tExt('pages.server.subdomains.tooltip.limitReached', { limit });
@@ -42,10 +42,10 @@ export default function ServerSubdomainsPage() {
   return (
     <ServerContentContainer
       title={tExt('pages.server.subdomains.title', {})}
-      subtitle={tExt('pages.server.subdomains.subtitle', { count, limit })}
+      subtitle={data ? tExt('pages.server.subdomains.subtitle', { count, limit }) : undefined}
       contentRight={
         <ServerCan action='subdomains.create'>
-          <ConditionalTooltip enabled={createDisabled} label={disabledReason}>
+          <ConditionalTooltip enabled={!isLoading && !!data && (limitReached || noDomains)} label={disabledReason}>
             <Button
               disabled={createDisabled}
               onClick={() => setCreateOpen(true)}

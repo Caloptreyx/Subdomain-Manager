@@ -10,10 +10,12 @@ import { useExtTranslations } from '../../../translations.ts';
 
 export default function SubdomainDeleteModal({
   subdomain,
+  allowForce = false,
   onDelete,
   ...props
 }: Omit<ModalProps, 'children'> & {
   subdomain: Subdomain;
+  allowForce?: boolean;
   onDelete: (force: boolean) => Promise<void>;
 }) {
   const { t: tExt } = useExtTranslations();
@@ -28,9 +30,9 @@ export default function SubdomainDeleteModal({
 
   const doConfirm = async () => {
     try {
-      await onDelete(dnsError !== null);
+      await onDelete(allowForce && dnsError !== null);
     } catch (error) {
-      if (dnsError === null && getHttpStatus(error) === 502) {
+      if (allowForce && dnsError === null && getHttpStatus(error) === 502) {
         const message = httpErrorToHuman(error);
         setDnsError(message);
         addToast(message, 'error');
@@ -44,7 +46,7 @@ export default function SubdomainDeleteModal({
     <ConfirmationModal
       title={tExt('pages.server.subdomains.modal.delete.title', {})}
       confirm={
-        dnsError !== null
+        allowForce && dnsError !== null
           ? tExt('pages.server.subdomains.modal.delete.forceConfirm', {})
           : tExt('pages.server.subdomains.button.delete', {})
       }
@@ -54,7 +56,7 @@ export default function SubdomainDeleteModal({
     >
       <Stack gap='md'>
         {tExt('pages.server.subdomains.modal.delete.content', { fqdn: subdomain.fqdn }).md()}
-        {dnsError !== null && (
+        {allowForce && dnsError !== null && (
           <Alert color='red'>{tExt('pages.server.subdomains.modal.delete.dnsFailed', { error: dnsError }).md()}</Alert>
         )}
       </Stack>

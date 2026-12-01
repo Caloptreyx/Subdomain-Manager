@@ -112,6 +112,8 @@ export default function RecordTemplatesEditor({
                 value={template.priority}
                 onChange={(v) => updateRow(index, { ...template, priority: Number(v) || 0 })}
                 min={0}
+                max={65535}
+                allowDecimal={false}
                 disabled={disabled}
                 w={100}
               />
@@ -120,6 +122,8 @@ export default function RecordTemplatesEditor({
                 value={template.weight}
                 onChange={(v) => updateRow(index, { ...template, weight: Number(v) || 0 })}
                 min={0}
+                max={65535}
+                allowDecimal={false}
                 disabled={disabled}
                 w={100}
               />
@@ -160,6 +164,8 @@ export default function RecordTemplatesEditor({
             value={template.ttl}
             onChange={(v) => updateRow(index, { ...template, ttl: Number(v) || 0 })}
             min={0}
+            max={86400}
+            allowDecimal={false}
             disabled={disabled}
             w={110}
           />

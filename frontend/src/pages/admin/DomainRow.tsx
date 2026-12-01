@@ -18,6 +18,26 @@ import updateDomain from '../../api/admin/updateDomain.ts';
 import verifyDomain from '../../api/admin/verifyDomain.ts';
 import { useExtTranslations } from '../../translations.ts';
 import { adminDomainsQueryKey } from './DomainsTab.tsx';
+import { adminSubdomainsQueryKey } from './SubdomainsTab.tsx';
+
+function parseSubdomainConflictCount(error: unknown): number | null {
+  if (
+    error &&
+    typeof error === 'object' &&
+    'response' in error &&
+    error.response &&
+    typeof error.response === 'object' &&
+    'data' in error.response &&
+    error.response.data &&
+    typeof error.response.data === 'object'
+  ) {
+    const data = error.response.data as { reason?: unknown; subdomain_count?: unknown };
+    if (data.reason === 'subdomains' && typeof data.subdomain_count === 'number') {
+      return data.subdomain_count;
+    }
+  }
+  return null;
+}
 
 export default function DomainRow({
   domain,
@@ -73,11 +93,15 @@ export default function DomainRow({
       addToast(tExt('pages.admin.subdomains.domains.toast.deleted', {}), 'success');
       closeDeleteModal();
       refresh();
+      queryClient.invalidateQueries({ queryKey: adminSubdomainsQueryKey });
     } catch (error) {
       if (hasSubdomains === null && getHttpStatus(error) === 409) {
-        setHasSubdomains(domain.subdomainCount);
-        addToast(httpErrorToHuman(error), 'error');
-        return;
+        const count = parseSubdomainConflictCount(error);
+        if (count !== null) {
+          setHasSubdomains(count);
+          addToast(httpErrorToHuman(error), 'error');
+          return;
+        }
       }
       throw error;
     }

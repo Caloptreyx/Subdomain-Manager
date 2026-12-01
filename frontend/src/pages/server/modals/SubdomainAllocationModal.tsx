@@ -30,17 +30,23 @@ export default function SubdomainAllocationModal({
   const { t: tExt } = useExtTranslations();
   const { addToast } = useToast();
 
+  const currentAllocationUuid = subdomain.allocation?.uuid ?? null;
+
   const [loading, setLoading] = useState(false);
-  const [allocationUuid, setAllocationUuid] = useState<string | null>(null);
+  const [allocationUuid, setAllocationUuid] = useState<string | null>(currentAllocationUuid);
 
   useEffect(() => {
-    if (!props.opened) {
+    if (props.opened) {
+      setAllocationUuid(currentAllocationUuid);
+    } else {
       setAllocationUuid(null);
     }
-  }, [props.opened]);
+  }, [props.opened, currentAllocationUuid]);
+
+  const unchanged = !allocationUuid || allocationUuid === currentAllocationUuid;
 
   const doUpdate = async () => {
-    if (!allocationUuid) return;
+    if (unchanged || loading) return;
     setLoading(true);
 
     try {
@@ -73,12 +79,14 @@ export default function SubdomainAllocationModal({
           label={tExt('pages.server.subdomains.modal.create.allocation', {})}
           serverUuid={serverUuid}
           admin={admin}
+          selectedAllocation={subdomain.allocation}
+          disabledValues={currentAllocationUuid ? [currentAllocationUuid] : undefined}
           value={allocationUuid}
           onChange={setAllocationUuid}
         />
 
         <ModalFooter>
-          <Button type='submit' loading={loading} disabled={!allocationUuid}>
+          <Button type='submit' loading={loading} disabled={unchanged}>
             {tExt('pages.server.subdomains.button.changeAllocation', {})}
           </Button>
           <Button variant='default' onClick={props.onClose}>

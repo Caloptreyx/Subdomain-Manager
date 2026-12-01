@@ -1,19 +1,24 @@
 import { faLink, faTrash } from '@fortawesome/free-solid-svg-icons';
+import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import CopyOnClick from '@/elements/CopyOnClick.tsx';
 import Badge from '@/elements/data-display/Badge.tsx';
 import { TableData, TableRow } from '@/elements/data-display/Table.tsx';
 import TableLink from '@/elements/data-display/TableLink.tsx';
+import Stack from '@/elements/layout/Stack.tsx';
 import ContextMenu, { ContextMenuToggle } from '@/elements/overlays/ContextMenu.tsx';
+import Tooltip from '@/elements/overlays/Tooltip.tsx';
 import FormattedTimestamp from '@/elements/time/FormattedTimestamp.tsx';
 import Code from '@/elements/typography/Code.tsx';
 import { useAdminCan } from '@/plugins/usePermissions.ts';
 import { useToast } from '@/providers/ToastProvider.tsx';
-import type { AdminSubdomain } from '../../lib/schemas.ts';
 import deleteSubdomain from '../../api/admin/deleteSubdomain.ts';
 import updateSubdomain from '../../api/admin/updateSubdomain.ts';
+import { type AdminSubdomain, formatAllocationAddress } from '../../lib/schemas.ts';
 import { useExtTranslations } from '../../translations.ts';
 import SubdomainAllocationModal from '../server/modals/SubdomainAllocationModal.tsx';
 import SubdomainDeleteModal from '../server/modals/SubdomainDeleteModal.tsx';
+import { adminDomainsQueryKey } from './DomainsTab.tsx';
 
 export default function AdminSubdomainRow({
   subdomain,
@@ -24,6 +29,7 @@ export default function AdminSubdomainRow({
 }) {
   const { t: tExt } = useExtTranslations();
   const { addToast } = useToast();
+  const queryClient = useQueryClient();
   const canManage = useAdminCan('subdomains.manage');
 
   const [openModal, setOpenModal] = useState<'allocation' | 'delete' | null>(null);
@@ -33,6 +39,7 @@ export default function AdminSubdomainRow({
     addToast(tExt('pages.server.subdomains.toast.deleted', {}), 'success');
     setOpenModal(null);
     onChanged();
+    queryClient.invalidateQueries({ queryKey: adminDomainsQueryKey });
   };
 
   return (
@@ -50,6 +57,7 @@ export default function AdminSubdomainRow({
         opened={openModal === 'delete'}
         onClose={() => setOpenModal(null)}
         subdomain={subdomain}
+        allowForce
         onDelete={doDelete}
       />
 
@@ -81,7 +89,9 @@ export default function AdminSubdomainRow({
             }}
           >
             <TableData>
-              <Code>{subdomain.fqdn}</Code>
+              <CopyOnClick content={subdomain.fqdn}>
+                <Code>{subdomain.fqdn}</Code>
+              </CopyOnClick>
             </TableData>
 
             <TableData>
@@ -91,11 +101,34 @@ export default function AdminSubdomainRow({
             <TableData>
               {subdomain.allocation ? (
                 <Code>
-                  {subdomain.allocation.ipAlias ?? subdomain.allocation.ip}:{subdomain.allocation.port}
+                  {formatAllocationAddress(
+                    subdomain.allocation.ip,
+                    subdomain.allocation.ipAlias,
+                    subdomain.allocation.port,
+                  )}
                 </Code>
               ) : (
-                <Badge color='yellow'>{tExt('pages.server.subdomains.badge.unknown', {})}</Badge>
+                <Tooltip label={tExt('pages.server.subdomains.tooltip.unknownAllocation', {})}>
+                  <Badge color='yellow'>{tExt('pages.server.subdomains.badge.unknown', {})}</Badge>
+                </Tooltip>
               )}
+            </TableData>
+
+            <TableData>
+              <Tooltip
+                label={
+                  <Stack gap={2}>
+                    {subdomain.records.map((record, index) => (
+                      <Code key={index}>
+                        {record.recordType} {record.name} -&gt; {record.content}
+                      </Code>
+                    ))}
+                    {subdomain.records.length === 0 && <Code>-</Code>}
+                  </Stack>
+                }
+              >
+                <Badge color='gray'>{subdomain.records.length}</Badge>
+              </Tooltip>
             </TableData>
 
             <TableData>

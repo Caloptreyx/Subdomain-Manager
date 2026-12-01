@@ -8,6 +8,8 @@ import AdminConfigurationPage from './pages/admin/AdminConfigurationPage.tsx';
 import ServerSubdomainsPage from './pages/server/ServerSubdomainsPage.tsx';
 import { getExtTranslations } from './translations.ts';
 
+const optionalNonNegativeInt = (v: unknown) => (v === '' || v === null || v === undefined ? undefined : Number(v));
+
 class CaloptreyxSubdomainsExtension extends Extension {
   public cardConfigurationPage: React.FC | null = AdminConfigurationPage;
   public cardIcon = <FontAwesomeIcon icon={faGlobe} />;
@@ -38,29 +40,55 @@ class CaloptreyxSubdomainsExtension extends Extension {
     );
 
     ctx.extensionRegistry.enterForms((forms) => {
-      for (const formId of ['admin.servers.create', 'admin.servers.update'] as const) {
-        forms.extend(formId, {
-          zodShape: {
-            featureLimits: z.object({
-              subdomains: z.number().int().min(0),
-            }),
+      // Leave `subdomains` unset on create so the backend applies the configured `default_limit`
+      // whenever the admin does not enter an explicit override.
+      forms.extend('admin.servers.create', {
+        zodShape: {
+          featureLimits: z.object({
+            subdomains: z.preprocess(optionalNonNegativeInt, z.number().int().min(0).optional()),
+          }),
+        },
+        initialValues: {
+          featureLimits: {
+            subdomains: '',
           },
-          initialValues: {
-            featureLimits: {
-              subdomains: 0,
+        },
+        transform: (fields) =>
+          insertFieldsAfter(fields, 'featureLimits.schedules', {
+            type: 'number',
+            name: 'featureLimits.subdomains',
+            label: () => getExtTranslations().t('serverForm.subdomainsLimit', {}),
+            description: () => getExtTranslations().t('serverForm.subdomainsLimitDefaultDescription', {}),
+            required: false,
+            props: {
+              placeholder: getExtTranslations().t('serverForm.subdomainsLimitDefaultPlaceholder', {}),
+              min: 0,
+              allowDecimal: false,
             },
+          } satisfies FieldDef),
+      });
+
+      forms.extend('admin.servers.update', {
+        zodShape: {
+          featureLimits: z.object({
+            subdomains: z.number().int().min(0),
+          }),
+        },
+        initialValues: {
+          featureLimits: {
+            subdomains: 0,
           },
-          transform: (fields) =>
-            insertFieldsAfter(fields, 'featureLimits.schedules', {
-              type: 'number',
-              name: 'featureLimits.subdomains',
-              label: () => getExtTranslations().t('serverForm.subdomainsLimit', {}),
-              description: () => getExtTranslations().t('serverForm.subdomainsLimitDescription', {}),
-              required: true,
-              props: { placeholder: '0', min: 0 },
-            } satisfies FieldDef),
-        });
-      }
+        },
+        transform: (fields) =>
+          insertFieldsAfter(fields, 'featureLimits.schedules', {
+            type: 'number',
+            name: 'featureLimits.subdomains',
+            label: () => getExtTranslations().t('serverForm.subdomainsLimit', {}),
+            description: () => getExtTranslations().t('serverForm.subdomainsLimitDescription', {}),
+            required: true,
+            props: { placeholder: '0', min: 0, allowDecimal: false },
+          } satisfies FieldDef),
+      });
     });
   }
 }

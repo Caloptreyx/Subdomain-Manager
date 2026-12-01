@@ -25,17 +25,6 @@ import { useExtTranslations } from '../../translations.ts';
 
 export const adminSettingsQueryKey = ['dev.caloptreyx.subdomains', 'admin', 'settings'] as const;
 
-function invalidRegexes(patterns: string[]): string[] {
-  return patterns.filter((pattern) => {
-    try {
-      new RegExp(pattern);
-      return false;
-    } catch {
-      return true;
-    }
-  });
-}
-
 export default function SettingsTab() {
   const { t: tExt } = useExtTranslations();
   const { addToast } = useToast();
@@ -48,14 +37,15 @@ export default function SettingsTab() {
     queryFn: () => getSettings(),
   });
 
-  const [settings, setSettings] = useState<ExtensionSettings | null>(null);
+  const [settings, setSettings] = useState<ExtensionSettings | null>(() => data ?? null);
+  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (data) {
+    if (data && !dirty) {
       setSettings(data);
     }
-  }, [data]);
+  }, [data, dirty]);
 
   const { data: eggGroups } = useQuery({
     queryKey: queryKeys.admin.eggs.grouped(),
@@ -77,23 +67,27 @@ export default function SettingsTab() {
     return { nestNames, eggNames, eggNests };
   }, [eggGroups]);
 
-  const invalidPatterns = useMemo(() => invalidRegexes(settings?.blacklist ?? []), [settings?.blacklist]);
-
   const doSave = async () => {
-    if (!settings || invalidPatterns.length > 0) return;
+    if (!settings) return;
     setSaving(true);
 
     try {
       await updateSettings(settings);
-      addToast(tExt('pages.admin.subdomains.settings.toast.saved', {}), 'success');
+      setDirty(false);
+      queryClient.setQueryData(adminSettingsQueryKey, settings);
       queryClient.invalidateQueries({ queryKey: adminSettingsQueryKey });
+      addToast(tExt('pages.admin.subdomains.settings.toast.saved', {}), 'success');
     } catch (msg) {
       addToast(httpErrorToHuman(msg), 'error');
     }
     setSaving(false);
   };
 
-  if (isLoading) {
+  if (error) {
+    return <Alert color='red'>{httpErrorToHuman(error)}</Alert>;
+  }
+
+  if (isLoading || !settings) {
     return (
       <Center py='lg'>
         <Spinner />
@@ -101,11 +95,10 @@ export default function SettingsTab() {
     );
   }
 
-  if (error || !settings) {
-    return <Alert color='red'>{error ? httpErrorToHuman(error) : null}</Alert>;
-  }
-
-  const update = (patch: Partial<ExtensionSettings>) => setSettings({ ...settings, ...patch });
+  const update = (patch: Partial<ExtensionSettings>) => {
+    setDirty(true);
+    setSettings({ ...settings, ...patch });
+  };
 
   const usedNestUuids = new Set(settings.nestRecords.map((entry) => entry.nestUuid));
   const nestOptions = (eggGroups ?? [])
@@ -136,20 +129,25 @@ export default function SettingsTab() {
       </Alert>
 
       <Stack gap='md'>
-        <TagsInput
-          label={tExt('pages.admin.subdomains.settings.form.blacklist', {})}
-          description={tExt('pages.admin.subdomains.settings.form.blacklistDescription', {})}
-          value={settings.blacklist}
-          onChange={(blacklist) => update({ blacklist })}
-          invalidTags={invalidPatterns}
-          error={
-            invalidPatterns.length > 0
-              ? tExt('pages.admin.subdomains.settings.form.blacklistInvalid', {
-                  pattern: invalidPatterns[0],
-                })
-              : undefined
-          }
-        />
+        <fieldset
+          disabled={!canManage}
+          style={{
+            border: 0,
+            padding: 0,
+            margin: 0,
+            ...(canManage ? {} : { opacity: 0.6, pointerEvents: 'none' }),
+          }}
+        >
+          <TagsInput
+            label={tExt('pages.admin.subdomains.settings.form.blacklist', {})}
+            description={tExt('pages.admin.subdomains.settings.form.blacklistDescription', {})}
+            value={settings.blacklist}
+            allowReordering={canManage}
+            onChange={(blacklist) => {
+              if (canManage) update({ blacklist });
+            }}
+          />
+        </fieldset>
 
         <NumberInput
           label={tExt('pages.admin.subdomains.settings.form.defaultLimit', {})}
@@ -157,6 +155,8 @@ export default function SettingsTab() {
           value={settings.defaultLimit}
           onChange={(value) => update({ defaultLimit: Number(value) || 0 })}
           min={0}
+          allowDecimal={false}
+          disabled={!canManage}
           w={220}
         />
       </Stack>
@@ -230,7 +230,7 @@ export default function SettingsTab() {
 
       <Group justify='flex-end'>
         <AdminCan action='subdomains.manage' cantSave>
-          <Button onClick={doSave} loading={saving} disabled={invalidPatterns.length > 0}>
+          <Button onClick={doSave} loading={saving}>
             {tExt('pages.admin.subdomains.settings.button.save', {})}
           </Button>
         </AdminCan>

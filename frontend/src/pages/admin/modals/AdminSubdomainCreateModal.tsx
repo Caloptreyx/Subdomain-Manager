@@ -61,7 +61,7 @@ export default function AdminSubdomainCreateModal({
   const selectedDomain = enabledDomains.find((domain) => domain.uuid === domainUuid) ?? null;
 
   const doCreate = async () => {
-    if (!server || !domainUuid || !allocationUuid) return;
+    if (!server || !domainUuid || !nameValid || !allocationUuid || loading) return;
     setLoading(true);
 
     try {

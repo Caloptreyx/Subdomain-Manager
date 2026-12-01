@@ -1,6 +1,7 @@
 import { faPlus, faSearch } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { Center } from '@mantine/core';
+import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import Button from '@/elements/buttons/Button.tsx';
 import { AdminCan } from '@/elements/Can.tsx';
@@ -12,10 +13,14 @@ import { useSearchablePaginatedTable } from '@/plugins/resource/useSearchablePag
 import getSubdomains from '../../api/admin/getSubdomains.ts';
 import { useExtTranslations } from '../../translations.ts';
 import AdminSubdomainRow from './AdminSubdomainRow.tsx';
+import { adminDomainsQueryKey } from './DomainsTab.tsx';
 import AdminSubdomainCreateModal from './modals/AdminSubdomainCreateModal.tsx';
+
+export const adminSubdomainsQueryKey = ['dev.caloptreyx.subdomains', 'admin', 'subdomains'] as const;
 
 export default function SubdomainsTab() {
   const { t: tExt } = useExtTranslations();
+  const queryClient = useQueryClient();
   const [createOpen, setCreateOpen] = useState(false);
 
   const {
@@ -27,13 +32,18 @@ export default function SubdomainsTab() {
     setPage,
     refetch,
   } = useSearchablePaginatedTable({
-    queryKey: ['dev.caloptreyx.subdomains', 'admin', 'subdomains'],
+    queryKey: adminSubdomainsQueryKey,
     fetcher: getSubdomains,
   });
 
+  const handleCreated = () => {
+    refetch();
+    queryClient.invalidateQueries({ queryKey: adminDomainsQueryKey });
+  };
+
   return (
     <>
-      <AdminSubdomainCreateModal opened={createOpen} onClose={() => setCreateOpen(false)} onCreated={refetch} />
+      <AdminSubdomainCreateModal opened={createOpen} onClose={() => setCreateOpen(false)} onCreated={handleCreated} />
 
       <Group justify='flex-end' mb='md'>
         <TextInput
@@ -55,6 +65,7 @@ export default function SubdomainsTab() {
           tExt('pages.admin.subdomains.subdomains.table.columns.subdomain', {}),
           tExt('pages.admin.subdomains.subdomains.table.columns.server', {}),
           tExt('pages.admin.subdomains.subdomains.table.columns.allocation', {}),
+          tExt('pages.admin.subdomains.subdomains.table.columns.records', {}),
           tExt('pages.admin.subdomains.subdomains.table.columns.created', {}),
           '',
         ]}

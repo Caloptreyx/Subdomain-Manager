@@ -11,9 +11,9 @@ import FormattedTimestamp from '@/elements/time/FormattedTimestamp.tsx';
 import Code from '@/elements/typography/Code.tsx';
 import { useServerCan } from '@/plugins/usePermissions.ts';
 import { useToast } from '@/providers/ToastProvider.tsx';
-import type { Subdomain } from '../../lib/schemas.ts';
 import deleteSubdomain from '../../api/server/deleteSubdomain.ts';
 import updateSubdomain from '../../api/server/updateSubdomain.ts';
+import { formatAllocationAddress, type Subdomain } from '../../lib/schemas.ts';
 import { useExtTranslations } from '../../translations.ts';
 import SubdomainAllocationModal from './modals/SubdomainAllocationModal.tsx';
 import SubdomainDeleteModal from './modals/SubdomainDeleteModal.tsx';
@@ -41,8 +41,8 @@ export default function SubdomainRow({
     queryClient.invalidateQueries({ queryKey: serverSubdomainsQueryKey(serverUuid) });
   };
 
-  const doDelete = async (force: boolean): Promise<void> => {
-    await deleteSubdomain(serverUuid, subdomain.uuid, force);
+  const doDelete = async (): Promise<void> => {
+    await deleteSubdomain(serverUuid, subdomain.uuid);
     addToast(tExt('pages.server.subdomains.toast.deleted', {}), 'success');
     setOpenModal(null);
     refresh();
@@ -101,7 +101,11 @@ export default function SubdomainRow({
             <TableData>
               {subdomain.allocation ? (
                 <Code>
-                  {subdomain.allocation.ipAlias ?? subdomain.allocation.ip}:{subdomain.allocation.port}
+                  {formatAllocationAddress(
+                    subdomain.allocation.ip,
+                    subdomain.allocation.ipAlias,
+                    subdomain.allocation.port,
+                  )}
                 </Code>
               ) : (
                 <Tooltip label={tExt('pages.server.subdomains.tooltip.unknownAllocation', {})}>

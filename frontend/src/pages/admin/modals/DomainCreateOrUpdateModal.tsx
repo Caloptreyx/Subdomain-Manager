@@ -1,5 +1,6 @@
 import { ModalProps } from '@mantine/core';
 import { zod4Resolver } from 'mantine-form-zod-resolver';
+import { useMemo } from 'react';
 import { z } from 'zod';
 import Button from '@/elements/buttons/Button.tsx';
 import { AdminCan } from '@/elements/Can.tsx';
@@ -16,26 +17,15 @@ import createDomain from '../../../api/admin/createDomain.ts';
 import updateDomain from '../../../api/admin/updateDomain.ts';
 import { useExtTranslations } from '../../../translations.ts';
 
-const domainFormSchema = z
-  .object({
-    domain: z.string().min(1),
-    provider: z.enum(['cloudflare', 'bunny', 'powerdns']),
-    zoneId: z.string().min(1),
-    // PowerDNS only; the URL and key are stored together as one credential,
-    // so they can only be changed together.
-    apiUrl: z.string(),
-    credential: z.string(),
-  })
-  .refine((values) => values.provider !== 'powerdns' || !values.credential.trim() || values.apiUrl.trim(), {
-    path: ['apiUrl'],
-    message: 'Required',
-  })
-  .refine((values) => values.provider !== 'powerdns' || !values.apiUrl.trim() || values.credential.trim(), {
-    path: ['credential'],
-    message: 'Required',
-  });
-
-type DomainFormValues = z.infer<typeof domainFormSchema>;
+type DomainFormValues = {
+  domain: string;
+  provider: 'cloudflare' | 'bunny' | 'powerdns';
+  zoneId: string;
+  // PowerDNS only; the URL and key are stored together as one credential,
+  // so they can only be changed together.
+  apiUrl: string;
+  credential: string;
+};
 
 const emptyValues: DomainFormValues = {
   domain: '',
@@ -67,6 +57,50 @@ export default function DomainCreateOrUpdateModal({
   const { t: tExt } = useExtTranslations();
 
   const editing = domain !== null;
+  const requiredMessage = tExt('pages.admin.subdomains.domains.modal.form.required', {});
+
+  const domainFormSchema = useMemo(
+    () =>
+      z
+        .object({
+          domain: z.string().trim().min(1, requiredMessage),
+          provider: z.enum(['cloudflare', 'bunny', 'powerdns']),
+          zoneId: z.string().trim().min(1, requiredMessage),
+          apiUrl: z.string(),
+          credential: z.string(),
+        })
+        .superRefine((values, ctx) => {
+          const credentialRequired = !editing || values.provider !== domain?.provider;
+          const hasCredential = values.credential.trim().length > 0;
+          const hasApiUrl = values.apiUrl.trim().length > 0;
+
+          if (credentialRequired && !hasCredential) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['credential'],
+              message: requiredMessage,
+            });
+          }
+
+          if (values.provider === 'powerdns') {
+            if ((credentialRequired || hasCredential) && !hasApiUrl) {
+              ctx.addIssue({
+                code: 'custom',
+                path: ['apiUrl'],
+                message: requiredMessage,
+              });
+            }
+            if (hasApiUrl && !hasCredential) {
+              ctx.addIssue({
+                code: 'custom',
+                path: ['credential'],
+                message: requiredMessage,
+              });
+            }
+          }
+        }),
+    [editing, domain?.provider, requiredMessage],
+  );
 
   const { form, handleClose, handleSubmit, loading, isDirty } = useModalForm<DomainFormValues>({
     validate: zod4Resolver(domainFormSchema),
@@ -87,19 +121,25 @@ export default function DomainCreateOrUpdateModal({
       const credential = packCredential(values);
       if (editing) {
         await updateDomain(domain.uuid, {
-          domain: values.domain,
+          domain: values.domain.trim(),
           provider: values.provider,
-          zoneId: values.zoneId,
+          zoneId: values.zoneId.trim(),
           ...(credential ? { credential } : {}),
         });
       } else {
-        await createDomain({ domain: values.domain, provider: values.provider, zoneId: values.zoneId, credential });
+        await createDomain({
+          domain: values.domain.trim(),
+          provider: values.provider,
+          zoneId: values.zoneId.trim(),
+          credential,
+        });
       }
       onSaved();
     },
   });
 
   const provider = form.getValues().provider;
+  const credentialRequired = !editing || provider !== domain?.provider;
 
   return (
     <FormModal
@@ -155,34 +195,32 @@ export default function DomainCreateOrUpdateModal({
 
         {provider === 'powerdns' && (
           <TextInput
-            withAsterisk={!editing}
+            withAsterisk={credentialRequired}
             label={tExt('pages.admin.subdomains.domains.modal.form.apiUrl', {})}
             description={tExt('pages.admin.subdomains.domains.modal.form.apiUrlPowerdns', {})}
-            placeholder={editing ? tExt('pages.admin.subdomains.domains.modal.form.apiUrlKeep', {}) : undefined}
+            placeholder={
+              credentialRequired ? undefined : tExt('pages.admin.subdomains.domains.modal.form.apiUrlKeep', {})
+            }
             {...form.getInputProps('apiUrl')}
           />
         )}
 
         <PasswordInput
-          withAsterisk={!editing}
+          withAsterisk={credentialRequired}
           label={
             provider === 'cloudflare'
               ? tExt('pages.admin.subdomains.domains.modal.form.credential', {})
               : tExt('pages.admin.subdomains.domains.modal.form.credentialApiKey', {})
           }
-          placeholder={editing ? tExt('pages.admin.subdomains.domains.modal.form.credentialKeep', {}) : undefined}
+          placeholder={
+            credentialRequired ? undefined : tExt('pages.admin.subdomains.domains.modal.form.credentialKeep', {})
+          }
           {...form.getInputProps('credential')}
         />
 
         <ModalFooter>
           <AdminCan action='subdomains.manage' cantSave>
-            <Button
-              type='submit'
-              loading={loading}
-              disabled={
-                !form.isValid() || (editing && !isDirty) || (!editing && form.getValues().credential.trim() === '')
-              }
-            >
+            <Button type='submit' loading={loading} disabled={!form.isValid() || (editing && !isDirty)}>
               {editing
                 ? tExt('pages.admin.subdomains.domains.button.edit', {})
                 : tExt('pages.admin.subdomains.domains.button.add', {})}

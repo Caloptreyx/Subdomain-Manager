@@ -9,6 +9,9 @@ const translations = defineTranslations({
     serverForm: {
       subdomainsLimit: 'Subdomains',
       subdomainsLimitDescription: 'Maximum number of subdomains this server may create.',
+      subdomainsLimitDefaultDescription:
+        'Maximum number of subdomains this server may create. Leave empty to use the extension default.',
+      subdomainsLimitDefaultPlaceholder: 'Default',
     },
     pages: {
       server: {
@@ -114,6 +117,7 @@ const translations = defineTranslations({
                 credential: 'API Token',
                 credentialApiKey: 'API Key',
                 credentialKeep: 'leave empty to keep current',
+                required: 'Required',
               },
             },
             deleteModal: {
@@ -134,7 +138,6 @@ const translations = defineTranslations({
             form: {
               blacklist: 'Name Blacklist',
               blacklistDescription: 'Regular expressions matched case-insensitively against requested subdomain names.',
-              blacklistInvalid: 'Invalid regular expression: {pattern}',
               defaultLimit: 'Default Subdomain Limit',
               defaultLimitDescription: 'Subdomain limit applied to new servers unless overridden.',
               defaultRecords: 'Default Record Templates',
@@ -189,6 +192,7 @@ const translations = defineTranslations({
                 subdomain: 'Subdomain',
                 server: 'Server',
                 allocation: 'Allocation',
+                records: 'Records',
                 created: 'Created',
               },
             },
