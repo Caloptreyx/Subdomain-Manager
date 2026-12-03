@@ -70,6 +70,12 @@ mod post {
         #[garde(length(chars, min = 1, max = 1024))]
         #[schema(min_length = 1, max_length = 1024)]
         credential: String,
+        #[garde(length(max = 200))]
+        #[serde(default)]
+        allowed_nest_uuids: Vec<uuid::Uuid>,
+        #[garde(length(max = 200))]
+        #[serde(default)]
+        allowed_egg_uuids: Vec<uuid::Uuid>,
     }
 
     #[derive(ToSchema, Serialize)]
@@ -158,6 +164,8 @@ mod post {
             &provider,
             &zone_id,
             &credential,
+            &data.allowed_nest_uuids,
+            &data.allowed_egg_uuids,
         )
         .await
         {
@@ -178,6 +186,8 @@ mod post {
                     "domain": domain.domain,
                     "provider": domain.provider,
                     "zone_id": domain.zone_id,
+                    "allowed_nest_uuids": domain.allowed_nest_uuids,
+                    "allowed_egg_uuids": domain.allowed_egg_uuids,
                 }),
             )
             .await;

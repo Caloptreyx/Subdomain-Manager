@@ -88,6 +88,12 @@ mod patch {
         #[garde(skip)]
         #[serde(default)]
         enabled: Option<bool>,
+        #[garde(length(max = 200))]
+        #[serde(default)]
+        allowed_nest_uuids: Option<Vec<uuid::Uuid>>,
+        #[garde(length(max = 200))]
+        #[serde(default)]
+        allowed_egg_uuids: Option<Vec<uuid::Uuid>>,
     }
 
     #[derive(ToSchema, Serialize)]
@@ -244,6 +250,8 @@ mod patch {
                 zone_id_changed.then_some(zone_id.as_str()),
                 new_credential.as_deref(),
                 data.enabled,
+                data.allowed_nest_uuids.as_deref(),
+                data.allowed_egg_uuids.as_deref(),
             )
             .await
         {
@@ -266,6 +274,8 @@ mod patch {
                     "provider": domain.provider,
                     "zone_id": domain.zone_id,
                     "enabled": domain.enabled,
+                    "allowed_nest_uuids": domain.allowed_nest_uuids,
+                    "allowed_egg_uuids": domain.allowed_egg_uuids,
                     "credential_changed": credential_provided,
                 }),
             )
