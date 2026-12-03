@@ -58,7 +58,7 @@ pub async fn auth(
 mod patch {
     use crate::{
         db::{ApiSubdomain, Subdomain},
-        service,
+        service::{self, UpdateInput, UpdateOptions},
     };
     use axum::http::StatusCode;
     use garde::Validate;
@@ -78,7 +78,15 @@ mod patch {
     #[derive(ToSchema, Validate, Deserialize)]
     pub struct Payload {
         #[garde(skip)]
-        allocation_uuid: uuid::Uuid,
+        #[serde(default)]
+        allocation_uuid: Option<uuid::Uuid>,
+        #[garde(length(chars, min = 1, max = 63))]
+        #[schema(min_length = 1, max_length = 63)]
+        #[serde(default)]
+        name: Option<String>,
+        #[garde(skip)]
+        #[serde(default)]
+        domain_uuid: Option<uuid::Uuid>,
     }
 
     #[derive(ToSchema, Serialize)]
@@ -91,6 +99,7 @@ mod patch {
         (status = BAD_REQUEST, body = ApiError),
         (status = UNAUTHORIZED, body = ApiError),
         (status = NOT_FOUND, body = ApiError),
+        (status = CONFLICT, body = ApiError),
     ), params(
         (
             "server" = uuid::Uuid,
@@ -119,7 +128,25 @@ mod patch {
                 .ok();
         }
 
-        service::change_allocation(&state, &server, &mut subdomain, data.allocation_uuid).await?;
+        let previous_name = subdomain.name.clone();
+        let previous_domain_uuid = subdomain.domain_uuid;
+        let previous_allocation_uuid = subdomain.allocation_uuid;
+
+        service::update(
+            &state,
+            &server,
+            &mut subdomain,
+            UpdateInput {
+                name: data.name,
+                domain_uuid: data.domain_uuid,
+                allocation_uuid: data.allocation_uuid,
+            },
+            UpdateOptions {
+                enforce_blacklist: true,
+                enforce_scoping: true,
+            },
+        )
+        .await?;
 
         let api_subdomain = Subdomain::by_uuid_joined_write(&state.database, subdomain.uuid)
             .await?
@@ -131,9 +158,13 @@ mod patch {
                 "server:subdomains.update",
                 serde_json::json!({
                     "uuid": subdomain.uuid,
+                    "previous_name": previous_name,
+                    "previous_domain_uuid": previous_domain_uuid,
+                    "previous_allocation_uuid": previous_allocation_uuid,
                     "name": subdomain.name,
+                    "domain_uuid": subdomain.domain_uuid,
                     "fqdn": api_subdomain.fqdn,
-                    "allocation_uuid": data.allocation_uuid,
+                    "allocation_uuid": subdomain.allocation_uuid,
                 }),
             )
             .await;
@@ -142,6 +173,78 @@ mod patch {
             subdomain: api_subdomain,
         })
         .ok()
+    }
+}
+
+mod sync {
+    use crate::service::{self, SyncResult};
+    use shared::{
+        ApiError, GetState,
+        models::{
+            server::{GetServer, GetServerActivityLogger},
+            user::{GetPermissionManager, GetUser},
+        },
+        response::{ApiResponse, ApiResponseResult},
+    };
+
+    use super::GetSubdomain;
+
+    #[utoipa::path(post, path = "/sync", responses(
+        (status = OK, body = SyncResult),
+        (status = BAD_REQUEST, body = ApiError),
+        (status = UNAUTHORIZED, body = ApiError),
+        (status = NOT_FOUND, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
+        (status = BAD_GATEWAY, body = ApiError),
+    ), params(
+        (
+            "server" = uuid::Uuid,
+            description = "The server ID",
+            example = "123e4567-e89b-12d3-a456-426614174000",
+        ),
+        (
+            "subdomain" = uuid::Uuid,
+            description = "The subdomain ID",
+            example = "123e4567-e89b-12d3-a456-426614174000",
+        ),
+    ))]
+    pub async fn route(
+        state: GetState,
+        permissions: GetPermissionManager,
+        user: GetUser,
+        server: GetServer,
+        mut subdomain: GetSubdomain,
+        activity_logger: GetServerActivityLogger,
+    ) -> ApiResponseResult {
+        permissions.has_server_permission("subdomains.update")?;
+
+        state
+            .cache
+            .ratelimit(
+                format!("client/servers/{}/subdomains/sync", server.uuid),
+                10,
+                60,
+                user.uuid.to_string(),
+            )
+            .await?;
+
+        let result = service::sync(&state, &server, &mut subdomain).await?;
+
+        activity_logger
+            .log(
+                "server:subdomains.sync",
+                serde_json::json!({
+                    "uuid": subdomain.uuid,
+                    "name": subdomain.name,
+                    "domain_uuid": subdomain.domain_uuid,
+                    "status": result.status,
+                    "created": result.created,
+                    "deleted": result.deleted,
+                }),
+            )
+            .await;
+
+        ApiResponse::new_serialized(result).ok()
     }
 }
 
@@ -210,6 +313,7 @@ mod delete {
 pub fn router(state: &State) -> OpenApiRouter<State> {
     OpenApiRouter::new()
         .routes(routes!(patch::route))
+        .routes(routes!(sync::route))
         .routes(routes!(delete::route))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state.clone())

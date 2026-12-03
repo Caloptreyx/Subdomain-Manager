@@ -52,6 +52,7 @@ mod get {
             limit,
             domains: domains
                 .into_iter()
+                .filter(|domain| domain.allows_server(server.nest.uuid, server.egg.uuid))
                 .map(|domain| ApiDomainRef {
                     uuid: domain.uuid,
                     domain: domain.domain,
@@ -59,6 +60,105 @@ mod get {
                 .collect(),
         })
         .ok()
+    }
+}
+
+mod check {
+    use crate::service::{self, CheckResult};
+    use axum::{extract::Query, http::StatusCode};
+    use garde::Validate;
+    use serde::Deserialize;
+    use shared::{
+        ApiError, GetState,
+        models::{
+            server::GetServer,
+            user::{GetPermissionManager, GetUser},
+        },
+        response::{ApiResponse, ApiResponseResult},
+    };
+    use utoipa::ToSchema;
+
+    #[derive(ToSchema, Validate, Deserialize)]
+    pub struct Params {
+        #[garde(skip)]
+        domain_uuid: uuid::Uuid,
+        #[garde(length(chars, max = 128))]
+        #[schema(max_length = 128)]
+        name: String,
+        #[garde(skip)]
+        #[serde(default)]
+        allocation_uuid: Option<uuid::Uuid>,
+        #[garde(skip)]
+        #[serde(default)]
+        exclude_subdomain_uuid: Option<uuid::Uuid>,
+    }
+
+    #[utoipa::path(get, path = "/check", responses(
+        (status = OK, body = CheckResult),
+        (status = BAD_REQUEST, body = ApiError),
+        (status = UNAUTHORIZED, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
+    ), params(
+        (
+            "server" = uuid::Uuid,
+            description = "The server ID",
+            example = "123e4567-e89b-12d3-a456-426614174000",
+        ),
+        (
+            "domain_uuid" = uuid::Uuid, Query,
+            description = "Target domain UUID",
+        ),
+        (
+            "name" = String, Query,
+            description = "Requested subdomain label",
+        ),
+        (
+            "allocation_uuid" = Option<uuid::Uuid>, Query,
+            description = "Selected server allocation UUID for DNS record preview",
+        ),
+        (
+            "exclude_subdomain_uuid" = Option<uuid::Uuid>, Query,
+            description = "Optional existing subdomain UUID to ignore when checking availability during a rename",
+        ),
+    ))]
+    pub async fn route(
+        state: GetState,
+        permissions: GetPermissionManager,
+        user: GetUser,
+        server: GetServer,
+        Query(params): Query<Params>,
+    ) -> ApiResponseResult {
+        permissions
+            .has_server_permission("subdomains.create")
+            .or_else(|_| permissions.has_server_permission("subdomains.update"))?;
+
+        state
+            .cache
+            .ratelimit(
+                format!("client/servers/{}/subdomains/check", server.uuid),
+                60,
+                60,
+                user.uuid.to_string(),
+            )
+            .await?;
+
+        if let Err(errors) = shared::utils::validate_data(&params) {
+            return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+        }
+
+        let result = service::check_availability(
+            &state,
+            &server,
+            params.domain_uuid,
+            &params.name,
+            params.allocation_uuid,
+            params.exclude_subdomain_uuid,
+        )
+        .await?;
+
+        ApiResponse::new_serialized(result).ok()
     }
 }
 
@@ -132,6 +232,7 @@ mod post {
             CreateOptions {
                 enforce_limit: true,
                 enforce_blacklist: true,
+                enforce_scoping: true,
             },
         )
         .await?;
@@ -164,6 +265,7 @@ pub fn router(state: &State) -> OpenApiRouter<State> {
     OpenApiRouter::new()
         .routes(routes!(get::route))
         .routes(routes!(post::route))
+        .routes(routes!(check::route))
         .nest("/{subdomain}", _subdomain_::router(state))
         .with_state(state.clone())
 }

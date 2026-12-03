@@ -4,13 +4,24 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 mod get {
     use crate::db::{ApiAdminSubdomain, Subdomain};
     use axum::{extract::Query, http::StatusCode};
-    use serde::Serialize;
+    use garde::Validate;
+    use serde::{Deserialize, Serialize};
     use shared::{
         ApiError, GetState,
         models::{Pagination, PaginationParamsWithSearch, user::GetPermissionManager},
         response::{ApiResponse, ApiResponseResult},
     };
     use utoipa::ToSchema;
+
+    #[derive(ToSchema, Validate, Deserialize)]
+    pub struct Params {
+        #[serde(flatten)]
+        #[garde(dive)]
+        pagination: PaginationParamsWithSearch,
+        #[garde(skip)]
+        #[serde(default)]
+        domain_uuid: Option<uuid::Uuid>,
+    }
 
     #[derive(ToSchema, Serialize)]
     struct Response {
@@ -37,11 +48,15 @@ mod get {
             "search" = Option<String>, Query,
             description = "Search term for items",
         ),
+        (
+            "domain_uuid" = Option<uuid::Uuid>, Query,
+            description = "Filter subdomains by domain UUID",
+        ),
     ))]
     pub async fn route(
         state: GetState,
         permissions: GetPermissionManager,
-        Query(params): Query<PaginationParamsWithSearch>,
+        Query(params): Query<Params>,
     ) -> ApiResponseResult {
         permissions.has_admin_permission("subdomains.read")?;
 
@@ -53,9 +68,10 @@ mod get {
 
         let subdomains = Subdomain::all_with_pagination(
             &state.database,
-            params.page,
-            params.per_page,
-            params.search.as_deref(),
+            params.pagination.page,
+            params.pagination.per_page,
+            params.pagination.search.as_deref(),
+            params.domain_uuid,
         )
         .await?;
 
@@ -119,8 +135,8 @@ mod post {
         subdomain: ApiAdminSubdomain,
     }
 
-    /// Admins are not bound by the server's subdomain limit or the name
-    /// blacklist.
+    /// Admins are not bound by the server's subdomain limit, the name
+    /// blacklist, or domain nest/egg scoping.
     #[utoipa::path(post, path = "/", responses(
         (status = OK, body = inline(Response)),
         (status = BAD_REQUEST, body = ApiError),
@@ -159,6 +175,7 @@ mod post {
             CreateOptions {
                 enforce_limit: false,
                 enforce_blacklist: false,
+                enforce_scoping: false,
             },
         )
         .await?;
@@ -190,9 +207,10 @@ mod post {
 mod patch {
     use crate::{
         db::{ApiAdminSubdomain, Subdomain},
-        service,
+        service::{self, UpdateInput, UpdateOptions},
     };
-    use axum::extract::Path;
+    use axum::{extract::Path, http::StatusCode};
+    use garde::Validate;
     use serde::{Deserialize, Serialize};
     use shared::{
         ApiError, GetState,
@@ -201,9 +219,18 @@ mod patch {
     };
     use utoipa::ToSchema;
 
-    #[derive(ToSchema, Deserialize)]
+    #[derive(ToSchema, Validate, Deserialize)]
     pub struct Payload {
-        allocation_uuid: uuid::Uuid,
+        #[garde(skip)]
+        #[serde(default)]
+        allocation_uuid: Option<uuid::Uuid>,
+        #[garde(length(chars, min = 1, max = 63))]
+        #[schema(min_length = 1, max_length = 63)]
+        #[serde(default)]
+        name: Option<String>,
+        #[garde(skip)]
+        #[serde(default)]
+        domain_uuid: Option<uuid::Uuid>,
     }
 
     #[derive(ToSchema, Serialize)]
@@ -215,6 +242,7 @@ mod patch {
         (status = OK, body = inline(Response)),
         (status = BAD_REQUEST, body = ApiError),
         (status = NOT_FOUND, body = ApiError),
+        (status = CONFLICT, body = ApiError),
     ), params(("subdomain" = uuid::Uuid, description = "The subdomain ID")), request_body = inline(Payload))]
     pub async fn route(
         state: GetState,
@@ -225,9 +253,32 @@ mod patch {
     ) -> ApiResponseResult {
         permissions.has_admin_permission("subdomains.manage")?;
 
+        if let Err(errors) = shared::utils::validate_data(&data) {
+            return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+        }
+
         let (mut subdomain, server) = super::load(&state, uuid).await?;
-        let previous = subdomain.allocation_uuid;
-        service::change_allocation(&state, &server, &mut subdomain, data.allocation_uuid).await?;
+        let previous_name = subdomain.name.clone();
+        let previous_domain_uuid = subdomain.domain_uuid;
+        let previous_allocation_uuid = subdomain.allocation_uuid;
+
+        service::update(
+            &state,
+            &server,
+            &mut subdomain,
+            UpdateInput {
+                name: data.name,
+                domain_uuid: data.domain_uuid,
+                allocation_uuid: data.allocation_uuid,
+            },
+            UpdateOptions {
+                enforce_blacklist: false,
+                enforce_scoping: false,
+            },
+        )
+        .await?;
 
         let api_subdomain = Subdomain::by_uuid_joined_write(&state.database, subdomain.uuid)
             .await?
@@ -239,10 +290,14 @@ mod patch {
                 "subdomains:subdomain.update",
                 serde_json::json!({
                     "uuid": subdomain.uuid,
+                    "previous_name": previous_name,
+                    "previous_domain_uuid": previous_domain_uuid,
+                    "previous_allocation_uuid": previous_allocation_uuid,
+                    "name": subdomain.name,
+                    "domain_uuid": subdomain.domain_uuid,
                     "fqdn": api_subdomain.subdomain.fqdn,
                     "server_uuid": server.uuid,
-                    "previous_allocation_uuid": previous,
-                    "allocation_uuid": data.allocation_uuid,
+                    "allocation_uuid": subdomain.allocation_uuid,
                 }),
             )
             .await;
@@ -251,6 +306,51 @@ mod patch {
             subdomain: api_subdomain,
         })
         .ok()
+    }
+}
+
+mod sync {
+    use crate::service::{self, SyncResult};
+    use axum::extract::Path;
+    use shared::{
+        ApiError, GetState,
+        models::{admin_activity::GetAdminActivityLogger, user::GetPermissionManager},
+        response::{ApiResponse, ApiResponseResult},
+    };
+
+    #[utoipa::path(post, path = "/{subdomain}/sync", responses(
+        (status = OK, body = SyncResult),
+        (status = BAD_REQUEST, body = ApiError),
+        (status = NOT_FOUND, body = ApiError),
+        (status = BAD_GATEWAY, body = ApiError),
+    ), params(("subdomain" = uuid::Uuid, description = "The subdomain ID")))]
+    pub async fn route(
+        state: GetState,
+        permissions: GetPermissionManager,
+        activity_logger: GetAdminActivityLogger,
+        Path(uuid): Path<uuid::Uuid>,
+    ) -> ApiResponseResult {
+        permissions.has_admin_permission("subdomains.manage")?;
+
+        let (mut subdomain, server) = super::load(&state, uuid).await?;
+        let result = service::sync(&state, &server, &mut subdomain).await?;
+
+        activity_logger
+            .log(
+                "subdomains:subdomain.sync",
+                serde_json::json!({
+                    "uuid": subdomain.uuid,
+                    "name": subdomain.name,
+                    "domain_uuid": subdomain.domain_uuid,
+                    "server_uuid": server.uuid,
+                    "status": result.status,
+                    "created": result.created,
+                    "deleted": result.deleted,
+                }),
+            )
+            .await;
+
+        ApiResponse::new_serialized(result).ok()
     }
 }
 
@@ -317,6 +417,7 @@ pub fn router(state: &State) -> OpenApiRouter<State> {
         .routes(routes!(get::route))
         .routes(routes!(post::route))
         .routes(routes!(patch::route))
+        .routes(routes!(sync::route))
         .routes(routes!(delete::route))
         .with_state(state.clone())
 }

@@ -1,4 +1,7 @@
-use super::{DnsProvider, DnsRecordInput, DnsRecordType, StoredRecord, http_client, validate_zone_id};
+use super::{
+    DnsProvider, DnsRecordInput, DnsRecordType, ProviderRecord, StoredRecord, http_client,
+    validate_zone_id,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -477,6 +480,133 @@ fn has_records_named(zone: &serde_json::Value, name: &str) -> bool {
     })
 }
 
+fn parse_record_type(raw: &str) -> Option<DnsRecordType> {
+    match raw {
+        "A" => Some(DnsRecordType::A),
+        "AAAA" => Some(DnsRecordType::AAAA),
+        "CNAME" => Some(DnsRecordType::CNAME),
+        "TXT" => Some(DnsRecordType::TXT),
+        "SRV" => Some(DnsRecordType::SRV),
+        _ => None,
+    }
+}
+
+/// Parses managed records matching `canonical_name` from a PowerDNS zone response.
+pub(crate) fn parse_zone_records(
+    zone: &serde_json::Value,
+    canonical_name: &str,
+) -> Vec<ProviderRecord> {
+    let Some(rrsets) = zone["rrsets"].as_array() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for rrset in rrsets {
+        let Some(name) = rrset["name"].as_str() else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case(canonical_name) {
+            continue;
+        }
+        let Some(record_type) = rrset["type"].as_str().and_then(parse_record_type) else {
+            continue;
+        };
+        let Some(records) = rrset["records"].as_array() else {
+            continue;
+        };
+        let fqdn = name.trim_end_matches('.').to_string();
+
+        for rec in records {
+            if rec["disabled"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let Some(raw_content) = rec["content"].as_str() else {
+                continue;
+            };
+            let id = RecordKey {
+                record_type,
+                name: name.to_string(),
+                content: raw_content.to_string(),
+            }
+            .encode();
+
+            match record_type {
+                DnsRecordType::SRV => {
+                    let mut parts = raw_content.split_whitespace();
+                    let priority = parts
+                        .next()
+                        .and_then(|v| v.parse::<u16>().ok())
+                        .unwrap_or(0);
+                    let weight = parts
+                        .next()
+                        .and_then(|v| v.parse::<u16>().ok())
+                        .unwrap_or(0);
+                    let port = parts
+                        .next()
+                        .and_then(|v| v.parse::<u16>().ok())
+                        .unwrap_or(0);
+                    let target = parts
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end_matches('.')
+                        .to_string();
+                    out.push(ProviderRecord {
+                        id,
+                        record_type,
+                        name: fqdn.clone(),
+                        content: target,
+                        priority,
+                        weight,
+                        port,
+                        proxied: false,
+                    });
+                }
+                DnsRecordType::CNAME => {
+                    out.push(ProviderRecord {
+                        id,
+                        record_type,
+                        name: fqdn.clone(),
+                        content: raw_content.trim_end_matches('.').to_string(),
+                        priority: 0,
+                        weight: 0,
+                        port: 0,
+                        proxied: false,
+                    });
+                }
+                DnsRecordType::TXT => {
+                    let chunks = parse_txt_chunks(raw_content);
+                    let joined: Vec<u8> = chunks.into_iter().flatten().collect();
+                    let content = String::from_utf8_lossy(&joined).into_owned();
+                    out.push(ProviderRecord {
+                        id,
+                        record_type,
+                        name: fqdn.clone(),
+                        content,
+                        priority: 0,
+                        weight: 0,
+                        port: 0,
+                        proxied: false,
+                    });
+                }
+                DnsRecordType::A | DnsRecordType::AAAA => {
+                    out.push(ProviderRecord {
+                        id,
+                        record_type,
+                        name: fqdn.clone(),
+                        content: raw_content.to_string(),
+                        priority: 0,
+                        weight: 0,
+                        port: 0,
+                        proxied: false,
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
 #[async_trait::async_trait]
 impl DnsProvider for PowerDnsProvider {
     async fn verify(&self) -> anyhow::Result<String> {
@@ -505,6 +635,25 @@ impl DnsProvider for PowerDnsProvider {
             .await?
             .ok_or_else(|| anyhow::anyhow!("powerdns: zone not found"))?;
         Ok(has_records_named(&zone, &name))
+    }
+
+    async fn list_records(&self, fqdns: &[&str]) -> anyhow::Result<Vec<ProviderRecord>> {
+        let mut results = Vec::new();
+        let mut seen: Vec<String> = Vec::with_capacity(fqdns.len());
+        for &fqdn in fqdns {
+            let name = canonical(fqdn);
+            if seen.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            seen.push(name.clone());
+
+            let zone = self
+                .zone(&[("rrset_name", name.as_str())])
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("powerdns: zone not found"))?;
+            results.extend(parse_zone_records(&zone, &name));
+        }
+        Ok(results)
     }
 
     // RRsets can only be replaced as a whole, so creating and deleting are
@@ -790,5 +939,52 @@ mod tests {
 
         assert!(RecordKey::decode("MX example.com. 10 mail.").is_err());
         assert!(RecordKey::decode("{invalid json").is_err());
+    }
+
+    #[test]
+    fn parse_zone_records_decodes_srv_txt_and_skips_disabled() {
+        let zone = serde_json::json!({
+            "name": "example.com.",
+            "rrsets": [
+                {
+                    "name": "mc.example.com.",
+                    "type": "A",
+                    "records": [
+                        { "content": "203.0.113.10", "disabled": false },
+                        { "content": "203.0.113.99", "disabled": true }
+                    ]
+                },
+                {
+                    "name": "_minecraft._tcp.mc.example.com.",
+                    "type": "SRV",
+                    "records": [
+                        { "content": "0 5 25565 mc.example.com.", "disabled": false }
+                    ]
+                },
+                {
+                    "name": "mc.example.com.",
+                    "type": "TXT",
+                    "records": [
+                        { "content": "\"hello\" \" world\"", "disabled": false }
+                    ]
+                }
+            ]
+        });
+
+        let a_and_txt = parse_zone_records(&zone, "mc.example.com.");
+        assert_eq!(a_and_txt.len(), 2);
+        assert_eq!(a_and_txt[0].record_type, DnsRecordType::A);
+        assert_eq!(a_and_txt[0].content, "203.0.113.10");
+        assert_eq!(a_and_txt[1].record_type, DnsRecordType::TXT);
+        assert_eq!(a_and_txt[1].content, "hello world");
+
+        let srv = parse_zone_records(&zone, "_minecraft._tcp.mc.example.com.");
+        assert_eq!(srv.len(), 1);
+        assert_eq!(srv[0].record_type, DnsRecordType::SRV);
+        assert_eq!(srv[0].priority, 0);
+        assert_eq!(srv[0].weight, 5);
+        assert_eq!(srv[0].port, 25565);
+        assert_eq!(srv[0].content, "mc.example.com");
+        assert!(RecordKey::decode(&srv[0].id).is_ok());
     }
 }

@@ -56,8 +56,27 @@ pub struct StoredRecord {
     pub content: String,
 }
 
+/// A DNS record currently present at the remote provider, used for drift
+/// detection and repair during DNS sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRecord {
+    pub id: String,
+    pub record_type: DnsRecordType,
+    pub name: String,
+    /// Normalized value (for SRV, the target host without trailing dot).
+    pub content: String,
+    pub priority: u16,
+    pub weight: u16,
+    pub port: u16,
+    pub proxied: bool,
+}
+
 #[async_trait::async_trait]
 pub trait DnsProvider: Send + Sync {
+    /// Whether this provider supports the `proxied` flag on A/AAAA/CNAME records.
+    fn supports_proxy(&self) -> bool {
+        false
+    }
     /// Verifies the credentials and zone exist; returns the zone name.
     async fn verify(&self) -> anyhow::Result<String>;
     /// Whether the zone already has a record of any type named `fqdn`.
@@ -74,6 +93,9 @@ pub trait DnsProvider: Send + Sync {
         }
         Ok(None)
     }
+    /// Lists all managed-type records currently present at the provider for
+    /// the given FQDNs.
+    async fn list_records(&self, fqdns: &[&str]) -> anyhow::Result<Vec<ProviderRecord>>;
     async fn create_record(&self, record: &DnsRecordInput) -> anyhow::Result<StoredRecord>;
     /// Deleting a record that no longer exists (404) counts as success.
     async fn delete_record(&self, id: &str) -> anyhow::Result<()>;

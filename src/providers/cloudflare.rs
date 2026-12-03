@@ -1,4 +1,7 @@
-use super::{DnsProvider, DnsRecordInput, DnsRecordType, StoredRecord, http_client, validate_zone_id};
+use super::{
+    DnsProvider, DnsRecordInput, DnsRecordType, ProviderRecord, StoredRecord, http_client,
+    validate_zone_id,
+};
 
 const BASE: &str = "https://api.cloudflare.com/client/v4";
 
@@ -136,8 +139,104 @@ pub(crate) fn create_body(record: &DnsRecordInput) -> serde_json::Value {
     }
 }
 
+fn parse_record_type(raw: &str) -> Option<DnsRecordType> {
+    match raw {
+        "A" => Some(DnsRecordType::A),
+        "AAAA" => Some(DnsRecordType::AAAA),
+        "CNAME" => Some(DnsRecordType::CNAME),
+        "TXT" => Some(DnsRecordType::TXT),
+        "SRV" => Some(DnsRecordType::SRV),
+        _ => None,
+    }
+}
+
+/// Parses a Cloudflare `GET /zones/{zone}/dns_records` response body into
+/// normalized `ProviderRecord` entries.
+pub(crate) fn parse_list_response(body: &serde_json::Value) -> anyhow::Result<Vec<ProviderRecord>> {
+    let records = body["result"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("cloudflare: list response missing result"))?;
+
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        let Some(id) = rec["id"].as_str() else {
+            continue;
+        };
+        let Some(record_type) = rec["type"].as_str().and_then(parse_record_type) else {
+            continue;
+        };
+        let Some(name) = rec["name"].as_str() else {
+            continue;
+        };
+        let name = name.trim_end_matches('.').to_string();
+
+        match record_type {
+            DnsRecordType::SRV => {
+                let data = &rec["data"];
+                let priority = data["priority"]
+                    .as_u64()
+                    .or_else(|| rec["priority"].as_u64())
+                    .unwrap_or(0) as u16;
+                let weight = data["weight"].as_u64().unwrap_or(0) as u16;
+                let port = data["port"].as_u64().unwrap_or(0) as u16;
+                let target = data["target"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_end_matches('.')
+                    .to_string();
+                out.push(ProviderRecord {
+                    id: id.to_string(),
+                    record_type,
+                    name,
+                    content: target,
+                    priority,
+                    weight,
+                    port,
+                    proxied: false,
+                });
+            }
+            DnsRecordType::CNAME => {
+                let content = rec["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_end_matches('.')
+                    .to_string();
+                out.push(ProviderRecord {
+                    id: id.to_string(),
+                    record_type,
+                    name,
+                    content,
+                    priority: 0,
+                    weight: 0,
+                    port: 0,
+                    proxied: rec["proxied"].as_bool().unwrap_or(false),
+                });
+            }
+            DnsRecordType::A | DnsRecordType::AAAA | DnsRecordType::TXT => {
+                let content = rec["content"].as_str().unwrap_or_default().to_string();
+                out.push(ProviderRecord {
+                    id: id.to_string(),
+                    record_type,
+                    name,
+                    content,
+                    priority: 0,
+                    weight: 0,
+                    port: 0,
+                    proxied: rec["proxied"].as_bool().unwrap_or(false),
+                });
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 #[async_trait::async_trait]
 impl DnsProvider for CloudflareProvider {
+    fn supports_proxy(&self) -> bool {
+        true
+    }
+
     async fn verify(&self) -> anyhow::Result<String> {
         let response = self
             .request(reqwest::Method::GET, &format!("/zones/{}", self.zone_id))
@@ -175,6 +274,34 @@ impl DnsProvider for CloudflareProvider {
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("cloudflare: list response missing result"))?;
         Ok(!records.is_empty())
+    }
+
+    async fn list_records(&self, fqdns: &[&str]) -> anyhow::Result<Vec<ProviderRecord>> {
+        let mut results = Vec::new();
+        let mut seen_names: Vec<&str> = Vec::with_capacity(fqdns.len());
+        for &fqdn in fqdns {
+            if seen_names.iter().any(|existing| existing.eq_ignore_ascii_case(fqdn)) {
+                continue;
+            }
+            seen_names.push(fqdn);
+
+            let response = self
+                .request(
+                    reqwest::Method::GET,
+                    &format!("/zones/{}/dns_records", self.zone_id),
+                )
+                .query(&[("name", fqdn), ("per_page", "100")])
+                .send()
+                .await?;
+
+            if !response.status().is_success() {
+                return Err(Self::response_error(response).await);
+            }
+
+            let body: serde_json::Value = response.json().await?;
+            results.extend(parse_list_response(&body)?);
+        }
+        Ok(results)
     }
 
     async fn create_record(&self, record: &DnsRecordInput) -> anyhow::Result<StoredRecord> {
@@ -320,5 +447,34 @@ mod tests {
         assert_eq!(body["data"]["target"], "mc.example.com");
         assert!(body.get("content").is_none());
         assert!(body.get("proxied").is_none());
+    }
+
+    #[test]
+    fn parse_list_response_parses_supported_records_and_skips_others() {
+        let body = serde_json::json!({
+            "result": [
+                { "id": "r1", "type": "A", "name": "mc.example.com", "content": "203.0.113.10", "proxied": true },
+                {
+                    "id": "r2",
+                    "type": "SRV",
+                    "name": "_minecraft._tcp.mc.example.com.",
+                    "data": { "priority": 0, "weight": 5, "port": 25565, "target": "mc.example.com." }
+                },
+                { "id": "r3", "type": "MX", "name": "mc.example.com", "content": "mail.example.com" },
+                { "id": "r4", "type": "CNAME", "name": "play.example.com", "content": "node1.example.net.", "proxied": false }
+            ]
+        });
+        let records = parse_list_response(&body).unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].id, "r1");
+        assert_eq!(records[0].record_type, DnsRecordType::A);
+        assert!(records[0].proxied);
+        assert_eq!(records[1].record_type, DnsRecordType::SRV);
+        assert_eq!(records[1].name, "_minecraft._tcp.mc.example.com");
+        assert_eq!(records[1].content, "mc.example.com");
+        assert_eq!(records[1].port, 25565);
+        assert_eq!(records[1].weight, 5);
+        assert_eq!(records[2].record_type, DnsRecordType::CNAME);
+        assert_eq!(records[2].content, "node1.example.net");
     }
 }

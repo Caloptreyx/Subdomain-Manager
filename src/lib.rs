@@ -221,7 +221,7 @@ impl Extension for ExtensionStruct {
                     ),
                     (
                         "update",
-                        "Allows changing which allocation a subdomain points at.",
+                        "Allows editing, renaming, and syncing the server's subdomains.",
                     ),
                     (
                         "delete",

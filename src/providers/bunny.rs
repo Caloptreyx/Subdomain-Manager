@@ -1,4 +1,7 @@
-use super::{DnsProvider, DnsRecordInput, DnsRecordType, StoredRecord, http_client, validate_zone_id};
+use super::{
+    DnsProvider, DnsRecordInput, DnsRecordType, ProviderRecord, StoredRecord, http_client,
+    validate_zone_id,
+};
 use tokio::sync::OnceCell;
 
 const BASE: &str = "https://api.bunny.net";
@@ -79,6 +82,77 @@ pub(crate) fn record_type_int(record_type: DnsRecordType) -> i64 {
         DnsRecordType::TXT => 3,
         DnsRecordType::SRV => 8,
     }
+}
+
+fn record_type_from_int(value: i64) -> Option<DnsRecordType> {
+    match value {
+        0 => Some(DnsRecordType::A),
+        1 => Some(DnsRecordType::AAAA),
+        2 => Some(DnsRecordType::CNAME),
+        3 => Some(DnsRecordType::TXT),
+        8 => Some(DnsRecordType::SRV),
+        _ => None,
+    }
+}
+
+/// Parses records matching any of `fqdns` from a Bunny `GET /dnszone/{zone}`
+/// response.
+pub(crate) fn parse_zone_records(
+    zone: &serde_json::Value,
+    fqdns: &[&str],
+) -> anyhow::Result<Vec<ProviderRecord>> {
+    let domain = parse_zone_domain(zone)?;
+    let records = zone["Records"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("bunny: zone response missing Records"))?;
+
+    let target_relatives: Vec<String> = fqdns
+        .iter()
+        .map(|fqdn| relative_name(fqdn, &domain))
+        .collect();
+
+    let mut out = Vec::new();
+    for rec in records {
+        let Some(id) = rec["Id"].as_i64() else {
+            continue;
+        };
+        let Some(record_type) = rec["Type"].as_i64().and_then(record_type_from_int) else {
+            continue;
+        };
+        let Some(rel_name) = rec["Name"].as_str() else {
+            continue;
+        };
+        if !target_relatives
+            .iter()
+            .any(|target| target.eq_ignore_ascii_case(rel_name))
+        {
+            continue;
+        }
+        let fqdn = if rel_name.is_empty() {
+            domain.clone()
+        } else {
+            format!("{rel_name}.{domain}")
+        };
+        let raw_value = rec["Value"].as_str().unwrap_or_default();
+        let content = match record_type {
+            DnsRecordType::CNAME | DnsRecordType::SRV => {
+                raw_value.trim_end_matches('.').to_string()
+            }
+            _ => raw_value.to_string(),
+        };
+        out.push(ProviderRecord {
+            id: id.to_string(),
+            record_type,
+            name: fqdn,
+            content,
+            priority: rec["Priority"].as_u64().unwrap_or(0) as u16,
+            weight: rec["Weight"].as_u64().unwrap_or(0) as u16,
+            port: rec["Port"].as_u64().unwrap_or(0) as u16,
+            proxied: false,
+        });
+    }
+
+    Ok(out)
 }
 
 fn parse_zone_domain(zone: &serde_json::Value) -> anyhow::Result<String> {
@@ -188,6 +262,16 @@ impl DnsProvider for BunnyProvider {
         let domain = parse_zone_domain(&zone)?;
         let _ = self.zone_domain.set(domain);
         zone_first_in_use(&zone, fqdns)
+    }
+
+    async fn list_records(&self, fqdns: &[&str]) -> anyhow::Result<Vec<ProviderRecord>> {
+        if fqdns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let zone = self.zone().await?;
+        let domain = parse_zone_domain(&zone)?;
+        let _ = self.zone_domain.set(domain);
+        parse_zone_records(&zone, fqdns)
     }
 
     async fn create_record(&self, record: &DnsRecordInput) -> anyhow::Result<StoredRecord> {
@@ -347,5 +431,29 @@ mod tests {
         assert_eq!(body["Priority"], 10);
         assert_eq!(body["Weight"], 5);
         assert_eq!(body["Port"], 25565);
+    }
+
+    #[test]
+    fn parse_zone_records_filters_by_fqdns_and_maps_fields() {
+        let zone = serde_json::json!({
+            "Domain": "example.com",
+            "Records": [
+                { "Id": 10, "Type": 0, "Name": "mc", "Value": "203.0.113.10" },
+                { "Id": 11, "Type": 8, "Name": "_minecraft._tcp.mc", "Value": "mc.example.com.", "Priority": 0, "Weight": 5, "Port": 25565 },
+                { "Id": 12, "Type": 0, "Name": "other", "Value": "198.51.100.1" },
+                { "Id": 13, "Type": 4, "Name": "mc", "Value": "mail.example.com" }
+            ]
+        });
+        let records =
+            parse_zone_records(&zone, &["mc.example.com", "_minecraft._tcp.mc.example.com"])
+                .unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].id, "10");
+        assert_eq!(records[0].record_type, DnsRecordType::A);
+        assert_eq!(records[0].name, "mc.example.com");
+        assert_eq!(records[1].id, "11");
+        assert_eq!(records[1].record_type, DnsRecordType::SRV);
+        assert_eq!(records[1].content, "mc.example.com");
+        assert_eq!(records[1].port, 25565);
     }
 }
