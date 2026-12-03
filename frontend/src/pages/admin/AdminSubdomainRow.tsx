@@ -1,10 +1,12 @@
-import { faLink, faTrash } from '@fortawesome/free-solid-svg-icons';
+import { faPencil, faRotate, faTrash } from '@fortawesome/free-solid-svg-icons';
 import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { httpErrorToHuman } from '@/api/axios.ts';
 import CopyOnClick from '@/elements/CopyOnClick.tsx';
 import Badge from '@/elements/data-display/Badge.tsx';
-import { TableData, TableRow } from '@/elements/data-display/Table.tsx';
+import { TableData, TableRow, TableSelectionCell } from '@/elements/data-display/Table.tsx';
 import TableLink from '@/elements/data-display/TableLink.tsx';
+import Group from '@/elements/layout/Group.tsx';
 import Stack from '@/elements/layout/Stack.tsx';
 import ContextMenu, { ContextMenuToggle } from '@/elements/overlays/ContextMenu.tsx';
 import Tooltip from '@/elements/overlays/Tooltip.tsx';
@@ -13,18 +15,25 @@ import Code from '@/elements/typography/Code.tsx';
 import { useAdminCan } from '@/plugins/usePermissions.ts';
 import { useToast } from '@/providers/ToastProvider.tsx';
 import deleteSubdomain from '../../api/admin/deleteSubdomain.ts';
+import syncSubdomain from '../../api/admin/syncSubdomain.ts';
 import updateSubdomain from '../../api/admin/updateSubdomain.ts';
-import { type AdminSubdomain, formatAllocationAddress } from '../../lib/schemas.ts';
+import { type AdminSubdomain, formatAllocationAddress, getSubdomainConnectAddress } from '../../lib/schemas.ts';
 import { useExtTranslations } from '../../translations.ts';
-import SubdomainAllocationModal from '../server/modals/SubdomainAllocationModal.tsx';
 import SubdomainDeleteModal from '../server/modals/SubdomainDeleteModal.tsx';
+import SubdomainEditModal from '../server/modals/SubdomainEditModal.tsx';
 import { adminDomainsQueryKey } from './DomainsTab.tsx';
 
 export default function AdminSubdomainRow({
   subdomain,
+  selectable = false,
+  selected = false,
+  onSelectChange,
   onChanged,
 }: {
   subdomain: AdminSubdomain;
+  selectable?: boolean;
+  selected?: boolean;
+  onSelectChange?: (checked: boolean) => void;
   onChanged: () => void;
 }) {
   const { t: tExt } = useExtTranslations();
@@ -32,7 +41,29 @@ export default function AdminSubdomainRow({
   const queryClient = useQueryClient();
   const canManage = useAdminCan('subdomains.manage');
 
-  const [openModal, setOpenModal] = useState<'allocation' | 'delete' | null>(null);
+  const [openModal, setOpenModal] = useState<'edit' | 'delete' | null>(null);
+  const [syncing, setSyncing] = useState(false);
+
+  const { address: connectAddress, hasSrv, needsPort } = getSubdomainConnectAddress(subdomain);
+
+  const doSync = () => {
+    if (syncing) return;
+    setSyncing(true);
+    syncSubdomain(subdomain.uuid)
+      .then((result) => {
+        if (result.status === 'in_sync') {
+          addToast(tExt('pages.server.subdomains.toast.inSync', {}), 'success');
+        } else {
+          addToast(
+            tExt('pages.server.subdomains.toast.repaired', { count: result.created + result.deleted }),
+            'success',
+          );
+        }
+        onChanged();
+      })
+      .catch((msg) => addToast(httpErrorToHuman(msg), 'error'))
+      .finally(() => setSyncing(false));
+  };
 
   const doDelete = async (force: boolean): Promise<void> => {
     await deleteSubdomain(subdomain.uuid, force);
@@ -44,14 +75,17 @@ export default function AdminSubdomainRow({
 
   return (
     <>
-      <SubdomainAllocationModal
-        opened={openModal === 'allocation'}
+      <SubdomainEditModal
+        opened={openModal === 'edit'}
         onClose={() => setOpenModal(null)}
         serverUuid={subdomain.server.uuid}
         subdomain={subdomain}
         admin
-        update={(allocationUuid) => updateSubdomain(subdomain.uuid, allocationUuid)}
-        onChanged={onChanged}
+        update={(payload) => updateSubdomain(subdomain.uuid, payload)}
+        onChanged={() => {
+          onChanged();
+          queryClient.invalidateQueries({ queryKey: adminDomainsQueryKey });
+        }}
       />
       <SubdomainDeleteModal
         opened={openModal === 'delete'}
@@ -65,9 +99,18 @@ export default function AdminSubdomainRow({
         items={[
           {
             type: 'action',
-            icon: faLink,
-            label: tExt('pages.server.subdomains.button.changeAllocation', {}),
-            onClick: () => setOpenModal('allocation'),
+            icon: faPencil,
+            label: tExt('pages.server.subdomains.button.edit', {}),
+            onClick: () => setOpenModal('edit'),
+            color: 'gray',
+            canAccess: canManage,
+          },
+          {
+            type: 'action',
+            icon: faRotate,
+            label: tExt('pages.server.subdomains.button.sync', {}),
+            onClick: doSync,
+            disabled: syncing || !subdomain.allocation,
             color: 'gray',
             canAccess: canManage,
           },
@@ -88,10 +131,34 @@ export default function AdminSubdomainRow({
               openMenu(e.clientX, e.clientY);
             }}
           >
+            {selectable && (
+              <TableSelectionCell
+                id={`subdomain-select-${subdomain.uuid}`}
+                checked={selected}
+                onChange={(checked) => onSelectChange?.(checked)}
+              />
+            )}
+
             <TableData>
-              <CopyOnClick content={subdomain.fqdn}>
-                <Code>{subdomain.fqdn}</Code>
-              </CopyOnClick>
+              <Group gap='xs' wrap='nowrap'>
+                <CopyOnClick content={connectAddress}>
+                  <Code>{connectAddress}</Code>
+                </CopyOnClick>
+                {hasSrv && (
+                  <Tooltip label={tExt('pages.server.subdomains.tooltip.srvConnect', { fqdn: subdomain.fqdn })}>
+                    <Badge color='teal' variant='light' size='xs'>
+                      {tExt('pages.server.subdomains.badge.srv', {})}
+                    </Badge>
+                  </Tooltip>
+                )}
+                {needsPort && (
+                  <Tooltip label={tExt('pages.server.subdomains.tooltip.portConnect', { address: connectAddress })}>
+                    <Badge color='gray' variant='light' size='xs'>
+                      {tExt('pages.server.subdomains.badge.portRequired', {})}
+                    </Badge>
+                  </Tooltip>
+                )}
+              </Group>
             </TableData>
 
             <TableData>

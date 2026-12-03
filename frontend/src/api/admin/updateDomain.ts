@@ -9,6 +9,8 @@ export const updateDomainSchema = z.object({
   zoneId: z.string().min(1).optional(),
   credential: z.string().optional(),
   enabled: z.boolean().optional(),
+  allowedNestUuids: z.array(z.string()).optional(),
+  allowedEggUuids: z.array(z.string()).optional(),
 });
 
 export default async (uuid: string, payload: z.infer<typeof updateDomainSchema>): Promise<Domain> => {

@@ -8,6 +8,8 @@ export const createDomainSchema = z.object({
   provider: z.enum(['cloudflare', 'bunny', 'powerdns']),
   zoneId: z.string().min(1),
   credential: z.string().min(1),
+  allowedNestUuids: z.array(z.string()).default([]),
+  allowedEggUuids: z.array(z.string()).default([]),
 });
 
 export default async (payload: z.infer<typeof createDomainSchema>): Promise<Domain> => {

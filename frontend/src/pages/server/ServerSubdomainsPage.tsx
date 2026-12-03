@@ -84,7 +84,13 @@ export default function ServerSubdomainsPage() {
         }
       >
         {data?.subdomains.map((subdomain) => (
-          <SubdomainRow key={subdomain.uuid} subdomain={subdomain} serverUuid={server.uuid} onChanged={refetch} />
+          <SubdomainRow
+            key={subdomain.uuid}
+            subdomain={subdomain}
+            serverUuid={server.uuid}
+            domains={data.domains}
+            onChanged={refetch}
+          />
         ))}
       </Table>
     </ServerContentContainer>

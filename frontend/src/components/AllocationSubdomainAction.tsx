@@ -9,6 +9,7 @@ import { useServerCan } from '@/plugins/usePermissions.ts';
 import { useToast } from '@/providers/ToastProvider.tsx';
 import { useServerStore } from '@/stores/server.ts';
 import getSubdomains from '../api/server/getSubdomains.ts';
+import { getSubdomainConnectAddress } from '../lib/schemas.ts';
 import SubdomainCreateModal from '../pages/server/modals/SubdomainCreateModal.tsx';
 import { serverSubdomainsQueryKey } from '../pages/server/ServerSubdomainsPage.tsx';
 import { useExtTranslations } from '../translations.ts';
@@ -45,14 +46,17 @@ export default function AllocationSubdomainAction({
   }
 
   const added: ContextMenuItem[] = [
-    ...subdomains.map((subdomain): ContextMenuItem => ({
-      type: 'action',
-      icon: faGlobe,
-      label: subdomain.fqdn,
-      onClick: handleCopyToClipboard(subdomain.fqdn, addToast),
-      color: 'gray',
-      canAccess: canRead,
-    })),
+    ...subdomains.map((subdomain): ContextMenuItem => {
+      const { address } = getSubdomainConnectAddress(subdomain);
+      return {
+        type: 'action',
+        icon: faGlobe,
+        label: address,
+        onClick: handleCopyToClipboard(address, addToast),
+        color: 'gray',
+        canAccess: canRead,
+      };
+    }),
     {
       type: 'action',
       icon: faPlus,

@@ -1,16 +1,22 @@
 import { ModalProps } from '@mantine/core';
+import { useQuery } from '@tanstack/react-query';
 import { zod4Resolver } from 'mantine-form-zod-resolver';
 import { useMemo } from 'react';
 import { z } from 'zod';
+import getAllEggs from '@/api/admin/nests/getAllEggs.ts';
 import Button from '@/elements/buttons/Button.tsx';
 import { AdminCan } from '@/elements/Can.tsx';
+import MultiSelect from '@/elements/input/MultiSelect.tsx';
 import PasswordInput from '@/elements/input/PasswordInput.tsx';
 import Select from '@/elements/input/Select.tsx';
 import TextInput from '@/elements/input/TextInput.tsx';
 import Stack from '@/elements/layout/Stack.tsx';
 import FormModal from '@/elements/modals/FormModal.tsx';
 import { ModalFooter } from '@/elements/modals/Modal.tsx';
+import Text from '@/elements/typography/Text.tsx';
+import { queryKeys } from '@/lib/queryKeys.ts';
 import { useModalForm } from '@/plugins/form/useModalForm.ts';
+import { useAdminCan } from '@/plugins/usePermissions.ts';
 import { useTranslations } from '@/providers/TranslationProvider.tsx';
 import type { Domain } from '../../../lib/schemas.ts';
 import createDomain from '../../../api/admin/createDomain.ts';
@@ -25,6 +31,8 @@ type DomainFormValues = {
   // so they can only be changed together.
   apiUrl: string;
   credential: string;
+  allowedNestUuids: string[];
+  allowedEggUuids: string[];
 };
 
 const emptyValues: DomainFormValues = {
@@ -33,6 +41,8 @@ const emptyValues: DomainFormValues = {
   zoneId: '',
   apiUrl: '',
   credential: '',
+  allowedNestUuids: [],
+  allowedEggUuids: [],
 };
 
 function packCredential(values: DomainFormValues): string {
@@ -55,9 +65,52 @@ export default function DomainCreateOrUpdateModal({
 }) {
   const { t } = useTranslations();
   const { t: tExt } = useExtTranslations();
+  const canReadEggs = useAdminCan('nests.read');
 
   const editing = domain !== null;
   const requiredMessage = tExt('pages.admin.subdomains.domains.modal.form.required', {});
+
+  const { data: eggGroups } = useQuery({
+    queryKey: queryKeys.admin.eggs.grouped(),
+    queryFn: () => getAllEggs(),
+    enabled: props.opened && canReadEggs,
+  });
+
+  const { nestOptions, eggOptions } = useMemo(() => {
+    const nestMap = new Map<string, string>();
+    const eggKnown = new Set<string>();
+
+    const nestOptions = (eggGroups ?? []).map((group) => {
+      nestMap.set(group.nest.uuid, group.nest.name);
+      return { value: group.nest.uuid, label: group.nest.name };
+    });
+
+    for (const uuid of domain?.allowedNestUuids ?? []) {
+      if (!nestMap.has(uuid)) {
+        nestOptions.push({ value: uuid, label: uuid });
+      }
+    }
+
+    const eggOptions = (eggGroups ?? [])
+      .map((group) => ({
+        group: group.nest.name,
+        items: group.eggs.map((egg) => {
+          eggKnown.add(egg.uuid);
+          return { value: egg.uuid, label: egg.name };
+        }),
+      }))
+      .filter((group) => group.items.length > 0);
+
+    const unknownEggs = (domain?.allowedEggUuids ?? []).filter((uuid) => !eggKnown.has(uuid));
+    if (unknownEggs.length > 0) {
+      eggOptions.push({
+        group: 'Other',
+        items: unknownEggs.map((uuid) => ({ value: uuid, label: uuid })),
+      });
+    }
+
+    return { nestOptions, eggOptions };
+  }, [eggGroups, domain]);
 
   const domainFormSchema = useMemo(
     () =>
@@ -68,6 +121,8 @@ export default function DomainCreateOrUpdateModal({
           zoneId: z.string().trim().min(1, requiredMessage),
           apiUrl: z.string(),
           credential: z.string(),
+          allowedNestUuids: z.array(z.string()),
+          allowedEggUuids: z.array(z.string()),
         })
         .superRefine((values, ctx) => {
           const credentialRequired = !editing || values.provider !== domain?.provider;
@@ -115,6 +170,8 @@ export default function DomainCreateOrUpdateModal({
             zoneId: domain.zoneId,
             apiUrl: '',
             credential: '',
+            allowedNestUuids: domain.allowedNestUuids,
+            allowedEggUuids: domain.allowedEggUuids,
           }
         : undefined,
     onSubmit: async (values) => {
@@ -124,6 +181,8 @@ export default function DomainCreateOrUpdateModal({
           domain: values.domain.trim(),
           provider: values.provider,
           zoneId: values.zoneId.trim(),
+          allowedNestUuids: values.allowedNestUuids,
+          allowedEggUuids: values.allowedEggUuids,
           ...(credential ? { credential } : {}),
         });
       } else {
@@ -132,6 +191,8 @@ export default function DomainCreateOrUpdateModal({
           provider: values.provider,
           zoneId: values.zoneId.trim(),
           credential,
+          allowedNestUuids: values.allowedNestUuids,
+          allowedEggUuids: values.allowedEggUuids,
         });
       }
       onSaved();
@@ -143,6 +204,7 @@ export default function DomainCreateOrUpdateModal({
 
   return (
     <FormModal
+      size='lg'
       {...props}
       title={
         editing
@@ -217,6 +279,30 @@ export default function DomainCreateOrUpdateModal({
           }
           {...form.getInputProps('credential')}
         />
+
+        {canReadEggs && (
+          <Stack gap='xs'>
+            <MultiSelect
+              label={tExt('pages.admin.subdomains.domains.modal.form.allowedNests', {})}
+              placeholder={tExt('pages.admin.subdomains.domains.modal.form.allowedNestsPlaceholder', {})}
+              data={nestOptions}
+              searchable
+              clearable
+              {...form.getInputProps('allowedNestUuids')}
+            />
+            <MultiSelect
+              label={tExt('pages.admin.subdomains.domains.modal.form.allowedEggs', {})}
+              placeholder={tExt('pages.admin.subdomains.domains.modal.form.allowedEggsPlaceholder', {})}
+              data={eggOptions}
+              searchable
+              clearable
+              {...form.getInputProps('allowedEggUuids')}
+            />
+            <Text size='xs' c='dimmed'>
+              {tExt('pages.admin.subdomains.domains.modal.form.scopeDescription', {})}
+            </Text>
+          </Stack>
+        )}
 
         <ModalFooter>
           <AdminCan action='subdomains.manage' cantSave>

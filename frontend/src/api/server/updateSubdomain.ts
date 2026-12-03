@@ -4,7 +4,9 @@ import { parseFromApi, serializeForApi } from '@/lib/serialization/api-transform
 import { type Subdomain, subdomainClientBase, subdomainSchema } from '../../lib/schemas.ts';
 
 export const updateSubdomainSchema = z.object({
-  allocationUuid: z.string(),
+  name: z.string().min(1).optional(),
+  domainUuid: z.string().optional(),
+  allocationUuid: z.string().optional(),
 });
 
 export default async (

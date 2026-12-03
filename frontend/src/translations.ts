@@ -21,17 +21,23 @@ const translations = defineTranslations({
           empty: 'No subdomains have been created yet.',
           button: {
             create: 'Create Subdomain',
-            changeAllocation: 'Change allocation',
+            edit: 'Edit',
+            save: 'Save changes',
+            sync: 'Sync DNS',
             delete: 'Delete',
           },
           badge: {
             unknown: 'Unknown',
             primary: 'Primary',
+            srv: 'SRV',
+            portRequired: 'Port required',
           },
           tooltip: {
             limitReached: 'This server has reached its limit of {limit} subdomains.',
             noDomains: 'No domains are configured. Ask an administrator to add one.',
             unknownAllocation: 'Allocation was removed or the server was transferred — assign a new one.',
+            srvConnect: 'Includes an SRV record — players can connect directly with {fqdn} (no port needed).',
+            portConnect: 'No SRV record — players must include the port ({address}) when connecting.',
           },
           table: {
             columns: {
@@ -40,6 +46,14 @@ const translations = defineTranslations({
               records: 'Records',
               created: 'Created',
             },
+          },
+          check: {
+            checking: 'Checking availability…',
+            available: 'Available',
+            previewTitle: 'DNS records preview ({count})',
+            type: 'Type',
+            name: 'Name',
+            target: 'Target',
           },
           modal: {
             create: {
@@ -50,9 +64,9 @@ const translations = defineTranslations({
               allocation: 'Allocation',
               preview: 'This subdomain will be reachable at {fqdn}',
             },
-            changeAllocation: {
-              title: 'Change Allocation',
-              content: 'Choose the new allocation for {fqdn}. Its DNS records will be recreated.',
+            edit: {
+              title: 'Edit Subdomain',
+              content: 'Update the domain, name or allocation for {fqdn}. Its DNS records will be updated.',
             },
             delete: {
               title: 'Delete Subdomain',
@@ -66,6 +80,8 @@ const translations = defineTranslations({
             created: 'Subdomain created.',
             updated: 'Subdomain updated.',
             deleted: 'Subdomain deleted.',
+            inSync: 'DNS records are in sync.',
+            repaired: 'Repaired {count} missing or drifted DNS record(s).',
           },
         },
       },
@@ -76,6 +92,7 @@ const translations = defineTranslations({
             domains: 'Domains',
             settings: 'Settings',
             subdomains: 'Subdomains',
+            maintenance: 'Maintenance',
           },
           domains: {
             empty: 'No domains are configured yet.',
@@ -85,11 +102,17 @@ const translations = defineTranslations({
               edit: 'Edit',
               delete: 'Delete',
             },
+            scope: {
+              all: 'All servers',
+              nestsCount: '{count} nest(s)',
+              eggsCount: '{count} egg(s)',
+            },
             table: {
               columns: {
                 domain: 'Domain',
                 provider: 'Provider',
                 zoneId: 'Zone ID',
+                scope: 'Scope',
                 enabled: 'Enabled',
                 subdomains: 'Subdomains',
                 created: 'Created',
@@ -117,6 +140,12 @@ const translations = defineTranslations({
                 credential: 'API Token',
                 credentialApiKey: 'API Key',
                 credentialKeep: 'leave empty to keep current',
+                allowedNests: 'Allowed Nests',
+                allowedNestsPlaceholder: 'All nests',
+                allowedEggs: 'Allowed Eggs',
+                allowedEggsPlaceholder: 'All eggs',
+                scopeDescription:
+                  'Leave both empty to allow all servers. If either is set, servers matching any selected nest or egg may use this domain.',
                 required: 'Required',
               },
             },
@@ -185,8 +214,22 @@ const translations = defineTranslations({
           subdomains: {
             empty: 'No subdomains exist yet.',
             createNotice:
-              'Admins can create subdomains on any server. The server limit and the name blacklist do not apply.',
+              'Admins can create subdomains on any server. The server limit, name blacklist and domain scoping do not apply.',
             search: 'Search subdomains…',
+            filterDomain: 'All domains',
+            bulk: {
+              selected: '{count} selected',
+              syncSelected: 'Sync selected',
+              deleteSelected: 'Delete selected',
+              deleteTitle: 'Delete Selected Subdomains',
+              deleteContent:
+                'Are you sure you want to delete **{count}** selected subdomain(s)? Their DNS records will be removed.',
+              deletedToast: 'Deleted {count} subdomain(s).',
+              deletedPartialToast: 'Deleted {deleted} subdomain(s); {failed} failed.',
+              syncedToast: 'Synced {total} subdomain(s): {repaired} repaired, {inSync} in sync.',
+              syncedPartialToast:
+                'Synced {total} subdomain(s): {repaired} repaired, {inSync} in sync, {failed} failed.',
+            },
             table: {
               columns: {
                 subdomain: 'Subdomain',
@@ -195,6 +238,36 @@ const translations = defineTranslations({
                 records: 'Records',
                 created: 'Created',
               },
+            },
+          },
+          maintenance: {
+            title: 'DNS Cleanup Queue',
+            description:
+              'DNS records that failed to delete during server deletion, allocation removal, transfer, or subdomain rename are retried automatically with exponential backoff.',
+            empty: 'No pending DNS cleanup jobs.',
+            button: {
+              refresh: 'Refresh',
+              retry: 'Retry now',
+              dismiss: 'Dismiss',
+            },
+            table: {
+              columns: {
+                domain: 'Domain',
+                records: 'Records',
+                attempts: 'Attempts',
+                lastError: 'Last Error',
+                nextAttempt: 'Next Attempt',
+              },
+            },
+            dismissModal: {
+              title: 'Dismiss Cleanup Job',
+              content:
+                'Are you sure you want to dismiss this cleanup job for **{domain}**? Any remaining remote DNS records ({count}) will be left in place.',
+            },
+            toast: {
+              retriedSuccess: 'Cleanup job completed and remote DNS records removed.',
+              retriedFailed: 'Retry failed ({remaining} record(s) remaining): {error}',
+              dismissed: 'Cleanup job dismissed.',
             },
           },
         },
