@@ -52,7 +52,7 @@ mod get {
             limit,
             domains: domains
                 .into_iter()
-                .filter(|domain| domain.allows_server(server.nest.uuid, server.egg.uuid))
+                .filter(|domain| domain.allows_server(server.egg.nest.uuid, server.egg.uuid))
                 .map(|domain| ApiDomainRef {
                     uuid: domain.uuid,
                     domain: domain.domain,

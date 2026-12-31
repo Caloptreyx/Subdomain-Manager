@@ -289,7 +289,7 @@ async fn render_records(
     records::render_records(
         settings(state)
             .await?
-            .records_for(server.egg.uuid, server.nest.uuid),
+            .records_for(server.egg.uuid, server.egg.nest.uuid),
         &vars,
         &target,
     )
@@ -362,7 +362,7 @@ pub async fn check_availability(
 
     let Some(domain) = Domain::by_uuid_write(&state.database, domain_uuid)
         .await?
-        .filter(|d| d.enabled && d.allows_server(server.nest.uuid, server.egg.uuid))
+        .filter(|d| d.enabled && d.allows_server(server.egg.nest.uuid, server.egg.uuid))
     else {
         return Ok(CheckResult {
             available: false,
@@ -479,7 +479,7 @@ pub async fn create(
         .await?
         .filter(|domain| domain.enabled)
         .ok_or_else(|| bad_request("domain not found"))?;
-    if options.enforce_scoping && !domain.allows_server(server.nest.uuid, server.egg.uuid) {
+    if options.enforce_scoping && !domain.allows_server(server.egg.nest.uuid, server.egg.uuid) {
         return Err(bad_request("this domain is not available for this server"));
     }
 
@@ -508,7 +508,7 @@ pub async fn create(
         .ok_or_else(|| bad_request("domain not found"))?;
 
         if options.enforce_scoping
-            && !locked_domain.allows_server(server.nest.uuid, server.egg.uuid)
+            && !locked_domain.allows_server(server.egg.nest.uuid, server.egg.uuid)
         {
             return Err(bad_request("this domain is not available for this server"));
         }
@@ -667,7 +667,7 @@ pub async fn update(
         .await?
         .filter(|domain| domain.enabled)
         .ok_or_else(|| bad_request("domain not found"))?;
-    if options.enforce_scoping && !new_domain.allows_server(server.nest.uuid, server.egg.uuid) {
+    if options.enforce_scoping && !new_domain.allows_server(server.egg.nest.uuid, server.egg.uuid) {
         return Err(bad_request("this domain is not available for this server"));
     }
 
@@ -726,7 +726,7 @@ pub async fn update(
         .ok_or_else(|| bad_request("domain not found"))?;
 
         if options.enforce_scoping
-            && !locked_domain.allows_server(server.nest.uuid, server.egg.uuid)
+            && !locked_domain.allows_server(server.egg.nest.uuid, server.egg.uuid)
         {
             return Err(bad_request("this domain is not available for this server"));
         }
